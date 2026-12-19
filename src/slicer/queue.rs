@@ -23,11 +23,12 @@ use super::options::SliceOptions;
 use super::{SlicerError, Slicing, calibrate, preview, storage};
 use crate::db::slicer::{self as store, Job, JobStats, JobStatus};
 use crate::db::{audit, now, printers};
-use crate::moonraker::MoonrakerError;
+use crate::moonraker::{MoonrakerError, files};
 use crate::state::AppState;
 
-/// The folder under `gcodes/` that sliced files go to.
-pub const OUTPUT_DIR: &str = "printpit";
+/// The folder under `gcodes/` that sliced files go to unless the printer says otherwise
+/// (`printers.upload_dir`), and for jobs queued before that setting existed.
+pub const DEFAULT_OUTPUT_DIR: &str = "printpit";
 /// Unfinished jobs one user may have at a time (a phone retrying can't fill the disk).
 pub const MAX_ACTIVE_PER_USER: i64 = 5;
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
@@ -346,7 +347,7 @@ fn job_stats(s: &SliceStats) -> JobStats {
     }
 }
 
-/// Uploads a sliced job's G-code to `gcodes/printpit/` and starts the print if asked.
+/// Uploads a sliced job's G-code to the folder chosen at submit and starts the print if asked.
 async fn upload(state: &AppState, id: i64) -> Result<(), Stop> {
     let slicing = state.slicing.clone().ok_or(Stop::Cancelled)?;
     let job = store::get_job(&state.db, id).await?.ok_or(Stop::Cancelled)?;
@@ -369,9 +370,10 @@ async fn upload(state: &AppState, id: i64) -> Result<(), Stop> {
         .await
         .map_err(|_| Stop::failed("the G-code is gone (removed after the retention period)"))?;
     let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
-    client.upload(OUTPUT_DIR, &name, false, body).await?;
+    let dir = options.output_dir.as_deref().unwrap_or(DEFAULT_OUTPUT_DIR);
+    client.upload(dir, &name, false, body).await?;
     state.dirs.invalidate(printer.id);
-    let path = format!("{OUTPUT_DIR}/{name}");
+    let path = files::join(dir, &name);
     if !store::uploaded(&state.db, id, &path).await? {
         return Err(Stop::Cancelled);
     }

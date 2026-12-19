@@ -52,6 +52,7 @@ async fn setup() -> S {
             notify: false,
             ca_cert: None,
             tls_skip_verify: false,
+            upload_dir: "printpit",
         },
     )
     .await

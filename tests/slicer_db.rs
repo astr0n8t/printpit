@@ -37,6 +37,7 @@ async fn printer(db: &Db, name: &str) -> i64 {
             notify: false,
             ca_cert: None,
             tls_skip_verify: false,
+            upload_dir: "printpit",
         },
     )
     .await

@@ -348,6 +348,7 @@ async fn undecryptable_key_is_reported() {
             notify: false,
             ca_cert: None,
             tls_skip_verify: false,
+            upload_dir: "printpit",
         },
     )
     .await
@@ -359,6 +360,42 @@ async fn undecryptable_key_is_reported() {
         "{}",
         res.body
     );
+}
+
+#[tokio::test]
+async fn upload_folder_is_kept_without_slicing() {
+    let (app, mut c, csrf) = admin().await;
+    let id = printers::create(
+        &app.state.db,
+        NewPrinter {
+            name: "Box",
+            base_url: "http://127.0.0.1:1",
+            api_key_enc: None,
+            webcam_override: None,
+            webcam_transform: None,
+            enabled: true,
+            notify: false,
+            ca_cert: None,
+            tls_skip_verify: false,
+            upload_dir: "",
+        },
+    )
+    .await
+    .unwrap();
+    let form = c.get_hx(&format!("/ui/printers/{id}")).await;
+    assert!(!form.body.contains("upload_dir"), "hidden while slicing is off");
+    c.post_hx(
+        &format!("/printers/{id}"),
+        &csrf,
+        &[
+            ("name", "Box"),
+            ("base_url", "http://127.0.0.1:1"),
+            ("enabled", "on"),
+        ],
+    )
+    .await;
+    let p = printers::get(&app.state.db, id).await.unwrap().unwrap();
+    assert_eq!(p.upload_dir, "", "kept");
 }
 
 // ── Test connection ──────────────────────────────────────────────────
@@ -433,6 +470,7 @@ async fn egress_allowlist_enforced_at_connect_time() {
                 notify: false,
                 ca_cert: None,
                 tls_skip_verify: false,
+                upload_dir: "printpit",
             },
         )
         .await

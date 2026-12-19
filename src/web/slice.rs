@@ -20,11 +20,11 @@ use crate::auth::{ClientIp, CurrentUser, Operator, RequireRole, Role};
 use crate::db::slicer::{self as store, Job, JobStatus, NewJob, StoredProfile};
 use crate::db::{audit, prefs, printers};
 use crate::error::AppError;
-use crate::moonraker::files::clean_name;
+use crate::moonraker::files::{self, clean_name};
 use crate::slicer::import::{self, Fit};
 use crate::slicer::options::{self, OptionsForm, SliceOptions};
 use crate::slicer::preview::View;
-use crate::slicer::queue::{self, MAX_ACTIVE_PER_USER, OUTPUT_DIR};
+use crate::slicer::queue::{self, MAX_ACTIVE_PER_USER};
 use crate::slicer::{Kind, Profile, Slicing, model, storage};
 use crate::state::AppState;
 use crate::web::layout::{HxRequest, Tab, page};
@@ -53,6 +53,8 @@ struct Choice {
 struct FormView {
     printer_id: i64,
     machine: String,
+    /// Where the G-code goes, for the form's note (`""` = the top level of `gcodes`).
+    upload_dir: String,
     processes: Vec<Choice>,
     filaments: Vec<Choice>,
     default_process: Option<i64>,
@@ -164,6 +166,7 @@ async fn tab_page(
                         Some(FormView {
                             printer_id: p.id,
                             machine: machine.info.name.clone(),
+                            upload_dir: p.upload_dir.clone(),
                             processes: choices(Kind::Process).await?,
                             filaments: choices(Kind::Filament).await?,
                             default_process: setup.default_process_id,
@@ -491,17 +494,20 @@ async fn queue_job(
     )
     .ok_or_else(|| Bad("Give the G-code a name with letters or digits.".into()))?;
     opts.output = Some(output.clone());
+    let dir = printer.upload_dir.clone();
+    let path = files::join(&dir, &output);
+    opts.output_dir = Some(dir.clone());
 
     // Asking the printer now is part of what the user asked for.
     let mut notes = Vec::new();
     let client = state.printer_client(&printer).ok();
     if !sub.replace
         && let Some(c) = &client
-        && let Ok(listing) = state.dirs.get(printer.id, c, OUTPUT_DIR).await
+        && let Ok(listing) = state.dirs.get(printer.id, c, &dir).await
         && listing.files.iter().any(|f| f.filename == output)
     {
         return Err(Bad(format!(
-            "{OUTPUT_DIR}/{output} is already on {}. Tick \"replace\" or give it another name.",
+            "{path} is already on {}. Tick \"replace\" or give it another name.",
             printer.name
         )));
     }
@@ -557,7 +563,7 @@ async fn queue_job(
         Some(printer.id),
         "slice_job_create",
         format!(
-            "job={id} model={} bytes={} process={} filament={} output={OUTPUT_DIR}/{output} start_print={start_print}",
+            "job={id} model={} bytes={} process={} filament={} output={path} start_print={start_print}",
             sub.model_name,
             sub.model_size,
             name_of(&process),
@@ -858,6 +864,7 @@ pub async fn reslice(
         Err(e) => return reply(&state, &user, id, None, Some(e)).await,
     };
     opts.output = old.output;
+    opts.output_dir = old.output_dir;
     opts.calibration = old.calibration;
     if !store::retry(&state.db, id, &opts.to_json(), false).await? {
         return reply(

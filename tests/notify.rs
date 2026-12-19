@@ -93,6 +93,7 @@ async fn setup(webhook: Option<&str>, notify: bool) -> (TestApp, Client, MockMoo
             notify,
             ca_cert: None,
             tls_skip_verify: false,
+            upload_dir: "printpit",
         },
     )
     .await
@@ -234,7 +235,7 @@ async fn admin_turns_notifications_on_in_the_form() {
             .fetch_one(&app.state.db)
             .await
             .unwrap();
-    assert!(detail.ends_with("notify=on"), "{detail}");
+    assert!(detail.contains(" notify=on "), "{detail}");
     for body in [list, c.get_hx(&format!("/ui/printers/{id}")).await.body] {
         assert!(!body.contains(TOKEN), "webhook URL leaked");
     }

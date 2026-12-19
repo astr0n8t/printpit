@@ -55,6 +55,7 @@ async fn setup_with(extra: &[(&str, &str)]) -> S {
             notify: false,
             ca_cert: None,
             tls_skip_verify: false,
+            upload_dir: "printpit",
         },
     )
     .await
@@ -603,6 +604,68 @@ async fn existing_files_need_replace() {
 }
 
 #[tokio::test]
+async fn the_upload_folder_is_per_printer() {
+    let mut s = setup().await;
+    let url = s.mock.url();
+    let edit = async |s: &mut S, dir: &str| {
+        let printer = s.printer;
+        s.c.post_hx(
+            &format!("/printers/{printer}"),
+            &s.csrf,
+            &[
+                ("name", "Voron"),
+                ("base_url", url.as_str()),
+                ("enabled", "on"),
+                ("upload_dir", dir),
+            ],
+        )
+        .await
+    };
+    let form = s.c.get_hx(&format!("/ui/printers/{}", s.printer)).await;
+    assert!(
+        form.body.contains(r#"name="upload_dir" value="printpit""#),
+        "{}",
+        form.body
+    );
+    for bad in ["../up", "a/../b", ".hidden", "x/.y"] {
+        let res = edit(&mut s, bad).await;
+        assert_eq!(res.status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}");
+        assert!(res.body.contains("Upload folder must be"), "{}", res.body);
+    }
+    // Blank is the top level of gcodes (what some touchscreens show).
+    edit(&mut s, " ").await;
+    let p = printers::get(&s.app.state.db, s.printer).await.unwrap().unwrap();
+    assert_eq!(p.upload_dir, "");
+    let tab = s.c.get_hx(&format!("/ui/slice?printer={}", s.printer)).await;
+    assert!(
+        tab.body.contains("the top level of the printer's files"),
+        "{}",
+        tab.body
+    );
+
+    s.submit(&[("output", "root")], "part.obj", &s.model("ok")).await;
+    let job = s.wait(s.latest().await.unwrap().id, JobStatus::Done).await;
+    assert_eq!(job.output_name.as_deref(), Some("root.gcode"));
+    assert!(s.mock.has_file("root.gcode"), "uploaded to the top level");
+    // The existing-file check looks in the same folder.
+    let res = s.submit(&[("output", "root")], "part.obj", &s.model("ok")).await;
+    assert!(
+        res.body.contains("root.gcode is already on Voron"),
+        "{}",
+        res.body
+    );
+
+    // A job keeps the folder it was submitted with; a new one uses the new setting.
+    edit(&mut s, "/sliced/parts/").await;
+    let p = printers::get(&s.app.state.db, s.printer).await.unwrap().unwrap();
+    assert_eq!(p.upload_dir, "sliced/parts");
+    s.submit(&[("output", "deep")], "part.obj", &s.model("ok")).await;
+    let job = s.wait(s.latest().await.unwrap().id, JobStatus::Done).await;
+    assert_eq!(job.output_name.as_deref(), Some("sliced/parts/deep.gcode"));
+    assert!(s.mock.has_file("sliced/parts/deep.gcode"));
+}
+
+#[tokio::test]
 async fn per_user_cap() {
     let mut s = setup().await;
     // Five unfinished jobs the queue never claims (it only takes queued ones).
@@ -777,6 +840,7 @@ async fn interrupted_jobs_fail_on_restart() {
             notify: false,
             ca_cert: None,
             tls_skip_verify: false,
+            upload_dir: "printpit",
         },
     )
     .await
