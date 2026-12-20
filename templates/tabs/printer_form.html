@@ -49,6 +49,13 @@
 {%- endfor %}
       </select>
     </div>
+{%- if slicing %}
+    <div class="field">
+      <label for="upload_dir">upload folder <span class="dim">(sliced g-code)</span></label>
+      <input id="upload_dir" name="upload_dir" value="{{ upload_dir }}" maxlength="255" placeholder="top level of gcodes" spellcheck="false" autocapitalize="none">
+      <p class="dim">The folder under the printer's G-code files that the Slice tab uploads to, e.g. <code>printpit</code> or <code>sliced/parts</code>. Leave blank to upload to the top level, which is the only place some printer touchscreens look. Moonraker creates the folder if it's missing.</p>
+    </div>
+{%- endif %}
     <div class="field">
       <label><input type="checkbox" name="enabled"{% if enabled %} checked{% endif %}>enabled</label>
     </div>

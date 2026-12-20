@@ -22,6 +22,8 @@ pub struct Printer {
     pub ca_cert: Option<String>,
     /// Accept any certificate on https:// (admin opt-in; `ca_cert` is then ignored).
     pub tls_skip_verify: bool,
+    /// Folder under `gcodes/` for sliced G-code (`""` = the top level).
+    pub upload_dir: String,
 }
 
 pub struct NewPrinter<'a> {
@@ -34,6 +36,7 @@ pub struct NewPrinter<'a> {
     pub notify: bool,
     pub ca_cert: Option<&'a str>,
     pub tls_skip_verify: bool,
+    pub upload_dir: &'a str,
 }
 
 /// What to do with the stored API key on update.
@@ -68,8 +71,8 @@ pub async fn create(db: &Db, p: NewPrinter<'_>) -> Result<i64, sqlx::Error> {
     let ts = now();
     sqlx::query_scalar(
         "INSERT INTO printers (name, base_url, api_key_enc, webcam_override, webcam_transform, enabled, notify,
-                               ca_cert, tls_skip_verify, sort_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM printers), ?, ?)
+                               ca_cert, tls_skip_verify, upload_dir, sort_order, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM printers), ?, ?)
          RETURNING id",
     )
     .bind(p.name)
@@ -81,6 +84,7 @@ pub async fn create(db: &Db, p: NewPrinter<'_>) -> Result<i64, sqlx::Error> {
     .bind(p.notify)
     .bind(p.ca_cert)
     .bind(p.tls_skip_verify)
+    .bind(p.upload_dir)
     .bind(ts)
     .bind(ts)
     .fetch_one(db)
@@ -92,7 +96,7 @@ pub async fn update(db: &Db, id: i64, p: NewPrinter<'_>, key: KeyChange) -> Resu
         KeyChange::Keep => {
             sqlx::query(
                 "UPDATE printers SET name = ?, base_url = ?, webcam_override = ?, webcam_transform = ?, enabled = ?,
-                 notify = ?, ca_cert = ?, tls_skip_verify = ?, updated_at = ? WHERE id = ?",
+                 notify = ?, ca_cert = ?, tls_skip_verify = ?, upload_dir = ?, updated_at = ? WHERE id = ?",
             )
             .bind(p.name)
             .bind(p.base_url)
@@ -102,6 +106,7 @@ pub async fn update(db: &Db, id: i64, p: NewPrinter<'_>, key: KeyChange) -> Resu
             .bind(p.notify)
             .bind(p.ca_cert)
             .bind(p.tls_skip_verify)
+            .bind(p.upload_dir)
             .bind(now())
             .bind(id)
             .execute(db)
@@ -114,7 +119,7 @@ pub async fn update(db: &Db, id: i64, p: NewPrinter<'_>, key: KeyChange) -> Resu
             };
             sqlx::query(
                 "UPDATE printers SET name = ?, base_url = ?, api_key_enc = ?, webcam_override = ?,
-                 webcam_transform = ?, enabled = ?, notify = ?, ca_cert = ?, tls_skip_verify = ?, updated_at = ? WHERE id = ?",
+                 webcam_transform = ?, enabled = ?, notify = ?, ca_cert = ?, tls_skip_verify = ?, upload_dir = ?, updated_at = ? WHERE id = ?",
             )
             .bind(p.name)
             .bind(p.base_url)
@@ -125,6 +130,7 @@ pub async fn update(db: &Db, id: i64, p: NewPrinter<'_>, key: KeyChange) -> Resu
             .bind(p.notify)
             .bind(p.ca_cert)
             .bind(p.tls_skip_verify)
+            .bind(p.upload_dir)
             .bind(now())
             .bind(id)
             .execute(db)

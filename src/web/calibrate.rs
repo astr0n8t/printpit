@@ -23,6 +23,7 @@ use crate::db::calibration::{self as cal_db, NewRun, Run, Step};
 use crate::db::slicer::{self as store, Job, JobStatus, NewJob, StoredProfile};
 use crate::db::{audit, prefs, printers};
 use crate::error::AppError;
+use crate::moonraker::files;
 use crate::slicer::Kind;
 use crate::slicer::calibrate::{self, Calibration, Change, Profiles, Test};
 use crate::slicer::options::{self, SliceOptions};
@@ -844,8 +845,11 @@ async fn queue_test(
             Err(_) => notes.push("The printer can't be reached, so it won't start printing.".into()),
         }
     }
+    let dir = ctx.printer.upload_dir.clone();
+    let path = files::join(&dir, &output);
     let opts = SliceOptions {
         output: Some(output.clone()),
+        output_dir: Some(dir),
         calibration: Some(c.clone()),
         ..SliceOptions::default()
     };
@@ -893,7 +897,7 @@ async fn queue_test(
         ctx.printer.id,
         "slice_job_create",
         format!(
-            "job={id} run={} calibration={} range={}..{} step={} process={} filament={} output={}/{output} start_print={start_print}",
+            "job={id} run={} calibration={} range={}..{} step={} process={} filament={} output={path} start_print={start_print}",
             ctx.run.id,
             test.slug(),
             c.start,
@@ -901,7 +905,6 @@ async fn queue_test(
             c.step,
             ctx.process.info.name,
             ctx.filament.info.name,
-            queue::OUTPUT_DIR
         ),
     )
     .await;

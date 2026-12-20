@@ -58,6 +58,9 @@ pub struct SliceOptions {
     pub copies: Option<u32>,
     /// The G-code's file name on the printer (from [`output_name`], decided at submit).
     pub output: Option<String>,
+    /// The folder under `gcodes/` it goes to (the printer's setting at submit; `""` is the top
+    /// level). `None` for jobs from before the setting: [`super::queue::DEFAULT_OUTPUT_DIR`].
+    pub output_dir: Option<String>,
     /// A calibration print (the model is printpit's own test piece).
     pub calibration: Option<super::calibrate::Calibration>,
 }
@@ -77,6 +80,7 @@ impl Default for SliceOptions {
             plate: 1,
             copies: None,
             output: None,
+            output_dir: None,
             calibration: None,
         }
     }
@@ -213,6 +217,7 @@ impl OptionsForm {
             plate,
             copies,
             output: None,
+            output_dir: None,
             calibration: None,
         })
     }

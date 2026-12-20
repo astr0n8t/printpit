@@ -15,15 +15,17 @@ use crate::auth::{Admin, ClientIp, RequireRole};
 use crate::db::printers::{self, API_KEY_CONTEXT, KeyChange, NewPrinter, Printer};
 use crate::db::{audit, presets};
 use crate::error::AppError;
-use crate::moonraker::MoonrakerError;
 use crate::moonraker::net::{base_string, normalise_ca, parse_base_url, parse_ca};
 use crate::moonraker::webcam::Transform;
+use crate::moonraker::{MoonrakerError, files};
+use crate::slicer::queue::DEFAULT_OUTPUT_DIR;
 use crate::state::AppState;
 use crate::web::layout::{HxRequest, Tab, page};
 use crate::web::temps::fmt_temp;
 
 const MAX_NAME: usize = 64;
 const MAX_KEY: usize = 256;
+const MAX_UPLOAD_DIR: usize = 255;
 
 struct Row {
     id: i64,
@@ -73,6 +75,9 @@ struct FormTemplate {
     key_dropped: bool,
     ca_cert: String,
     tls_skip_verify: bool,
+    upload_dir: String,
+    /// The upload folder only shows when slicing is configured.
+    slicing: bool,
     error: Option<String>,
 }
 
@@ -106,6 +111,9 @@ pub struct PrinterForm {
     ca_cert: String,
     #[serde(default)]
     tls_skip_verify: Option<String>,
+    /// Missing (slicing off, so not on the form) keeps what's stored.
+    #[serde(default)]
+    upload_dir: Option<String>,
 }
 
 struct Valid {
@@ -118,6 +126,7 @@ struct Valid {
     notify: bool,
     ca_cert: Option<String>,
     tls_skip_verify: bool,
+    upload_dir: Option<String>,
 }
 
 fn row(state: &AppState, p: Printer) -> Row {
@@ -238,6 +247,8 @@ pub async fn new_form(
         key_dropped: false,
         ca_cert: String::new(),
         tls_skip_verify: false,
+        upload_dir: DEFAULT_OUTPUT_DIR.into(),
+        slicing: state.slicing.is_some(),
         error: None,
     }
     .render()?;
@@ -278,6 +289,8 @@ pub(crate) async fn edit_page(
         key_dropped: false,
         ca_cert: p.ca_cert.unwrap_or_default(),
         tls_skip_verify: p.tls_skip_verify,
+        upload_dir: p.upload_dir,
+        slicing: state.slicing.is_some(),
         error: None,
     }
     .render()?;
@@ -342,6 +355,16 @@ async fn validate(state: &AppState, f: &PrinterForm, except: Option<i64>) -> Res
         parse_ca(pem).map_err(|e| format!("TLS certificate: {e}"))?;
     }
 
+    let upload_dir = f
+        .upload_dir
+        .as_deref()
+        .map(|d| {
+            clean_upload_dir(d).ok_or(
+                "Upload folder must be a folder under gcodes like printpit or sliced/parts, or blank for the top level.",
+            )
+        })
+        .transpose()?;
+
     Ok(Valid {
         name: name.to_string(),
         base_url: base_string(&url),
@@ -352,7 +375,15 @@ async fn validate(state: &AppState, f: &PrinterForm, except: Option<i64>) -> Res
         notify: f.notify.is_some(),
         ca_cert,
         tls_skip_verify: f.tls_skip_verify.is_some(),
+        upload_dir,
     })
+}
+
+/// A `gcodes`-relative folder: no `..`, no hidden segments, `""` for the top level.
+fn clean_upload_dir(raw: &str) -> Option<String> {
+    let dir = files::clean_path(raw.trim())?;
+    let ok = dir.len() <= MAX_UPLOAD_DIR && !dir.split('/').any(|seg| seg.starts_with('.'));
+    ok.then_some(dir)
 }
 
 /// Audit wording for the CA field (never the certificate itself: its names are printer addresses).
@@ -398,6 +429,8 @@ fn form_error(
             f.ca_cert.clone()
         },
         tls_skip_verify: f.tls_skip_verify.is_some(),
+        upload_dir: f.upload_dir.clone().unwrap_or_else(|| DEFAULT_OUTPUT_DIR.into()),
+        slicing: state.slicing.is_some(),
         error: Some(error),
     }
     .render()?;
@@ -434,6 +467,7 @@ pub async fn create(
             notify: v.notify && state.notifier.enabled(),
             ca_cert: v.ca_cert.as_deref(),
             tls_skip_verify: v.tls_skip_verify,
+            upload_dir: v.upload_dir.as_deref().unwrap_or(DEFAULT_OUTPUT_DIR),
         },
     )
     .await?;
@@ -502,6 +536,7 @@ pub async fn update(
             },
             ca_cert: v.ca_cert.as_deref(),
             tls_skip_verify: v.tls_skip_verify,
+            upload_dir: v.upload_dir.as_deref().unwrap_or(&existing.upload_dir),
         },
         key,
     )
@@ -513,11 +548,12 @@ pub async fn update(
             printer_id: Some(id),
             action: "printer_update",
             detail: Some(format!(
-                "name={} api_key={key_note} ca={} verify={} notify={}",
+                "name={} api_key={key_note} ca={} verify={} notify={} upload_dir={}",
                 v.name,
                 ca_note(existing.ca_cert.as_deref(), v.ca_cert.as_deref()),
                 verify_note(v.tls_skip_verify),
-                if v.notify { "on" } else { "off" }
+                if v.notify { "on" } else { "off" },
+                v.upload_dir.as_deref().unwrap_or(&existing.upload_dir)
             )),
             ip: ip.to_string_opt(),
         },
