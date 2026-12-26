@@ -156,6 +156,55 @@ EOF
 done
 ok "each plate of another printer's 3MF, as the plate editor shows it"
 
+# With the project's own filaments there's a prime tower: printed where the scene shows it, on the
+# space the scene keeps for it, and where it's dragged to.
+tower() { # <gcode> <null (the scene's own place) | [x, y]>
+    python3 - "$work/scene.bin" "$work/$1" "$2" "$(header "$1" x-slice-layers)" <<'EOF'
+import json, math, re, sys
+raw = open(sys.argv[1], "rb").read()
+scene = json.loads(raw[4 : 4 + int.from_bytes(raw[:4], "little")])
+plate, t = scene["plates"][0], scene["tower"]
+at = json.loads(sys.argv[3]) or plate["towered"]["at"]
+on_it = [scene["items"][i["item"]]["filaments"] for i in plate["towered"]["fit"]["items"]]
+used = set(plate["filaments"]).union(*on_it)
+w, d, brim = t["sizes"][len(used) - 1][math.ceil(int(sys.argv[4]) * 0.2 / t["step"])]
+on, xs, ys = False, [], []
+for line in open(sys.argv[2]):
+    if line.startswith(";TYPE:"):
+        on = line.startswith(";TYPE:Prime tower")
+    elif re.match(r"; CP TOOLCHANGE END|;LAYER_CHANGE", line):
+        on = False
+    elif on and line.startswith("G1 ") and re.search(r" E\d*\.?\d*[1-9]", line):
+        for axis, seen in ("X", xs), ("Y", ys):
+            seen += [float(v) for v in re.findall(axis + r"([\d.]+)", line)]
+assert xs, "no prime tower"
+box = [min(xs), min(ys), max(xs), max(ys)]
+kept = [at[0] - brim, at[1] - brim, at[0] + w + brim, at[1] + d + brim]
+print("printed", [round(v, 1) for v in box], "kept free", [round(v, 1) for v in kept])
+assert all(b >= k - 1.5 for b, k in zip(box[:2], kept)), "outside"
+assert all(b <= k + 1.5 for b, k in zip(box[2:], kept[2:])), "outside"
+assert box[2] - box[0] > w / 2 and box[3] - box[1] > d / 2, "much smaller"
+EOF
+}
+[ "$(slice tower.gcode machine.json process.json filament.json plates.3mf '{"project_settings": true}')" = 200 ] \
+    || fail "project settings: $(cat "$work/tower.gcode")"
+tower tower.gcode null || fail "the prime tower isn't where the scene shows it"
+[ "$(slice moved.gcode machine.json process.json filament.json plates.3mf '{"project_settings": true, "tower": [200, 40],
+    "placement": [{"item": 0, "x": 60, "y": 60, "rot": [1, 0, 0, 0]},
+                  {"item": 1, "x": 60, "y": 200, "rot": [1, 0, 0, 0]}]}')" = 200 ] \
+    || fail "tower moved: $(cat "$work/moved.gcode")"
+tower moved.gcode '[200, 40]' || fail "the prime tower isn't where it was put"
+ok "a project's prime tower stands where the plate editor shows it"
+
+# STEP: Orca can't read it, so the worker converts it (a 20 mm cube with a 10 mm hole).
+cp "$(dirname "$0")/../tests/fixtures/cube.step" "$work/cube.step"
+[ "$(slice step.gcode machine.json process.json filament.json cube.step)" = 200 ] || fail "STEP: $(cat "$work/step.gcode")"
+[ "$(header step.gcode x-slice-layers)" = 100 ] || fail "STEP layers: $(header step.gcode x-slice-layers)"
+printf 'ISO-10303-21;\nnot really\n' > "$work/junk.step"
+[ "$(slice junk.out machine.json process.json filament.json junk.step)" = 422 ] || fail "junk STEP status"
+grep -q '"kind":"model"' "$work/junk.out" || fail "junk STEP kind: $(cat "$work/junk.out")"
+ok "STEP is converted and sliced"
+
 head -c 4096 /dev/urandom > "$work/junk.stl"
 [ "$(slice junk.out machine.json process.json filament.json junk.stl)" = 422 ] || fail "junk model status"
 grep -q '"kind":"model"' "$work/junk.out" || fail "junk model kind: $(cat "$work/junk.out")"

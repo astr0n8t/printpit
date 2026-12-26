@@ -138,9 +138,16 @@ fn line_event(st: &mut State, line: &str, f: &mut impl FnMut(Event)) {
 }
 
 fn comment_event(st: &mut State, comment: &str, f: &mut impl FnMut(Event)) {
-    if let Some(t) = comment.strip_prefix("TYPE:") {
+    // One of Orca's two prime towers is written in Bambu's style: `; FEATURE: …`, `; LINE_WIDTH: …`.
+    let either = |ours: &str, bambus: &str| {
+        let spaced = comment.strip_prefix(' ');
+        comment
+            .strip_prefix(ours)
+            .or_else(|| spaced.and_then(|c| c.strip_prefix(bambus)))
+    };
+    if let Some(t) = either("TYPE:", "FEATURE:") {
         st.feature = Feature::from_type(t);
-    } else if let Some(w) = comment.strip_prefix("WIDTH:") {
+    } else if let Some(w) = either("WIDTH:", "LINE_WIDTH:") {
         st.width = positive(w).unwrap_or(st.width);
     } else if let Some(h) = comment.strip_prefix("HEIGHT:") {
         st.height = positive(h).unwrap_or(st.height);
@@ -316,6 +323,16 @@ mod tests {
         ] {
             assert_eq!(Feature::from_type(t), f, "{t}");
         }
+    }
+
+    #[test]
+    fn a_tower_in_bambus_style_is_a_tower() {
+        let s = segments(
+            "M83\n;TYPE:Internal solid infill\n;WIDTH:0.4\n;HEIGHT:0.2\nG1 Z0.2\nG1 X5 Y0 E1\n\
+             ; FEATURE: Prime tower\n; LINE_WIDTH: 0.500000\nG1 X9 Y0 E1\n",
+        );
+        assert_eq!((s[0].feature, s[0].width), (Feature::Interior, 0.4));
+        assert_eq!((s[1].feature, s[1].width), (Feature::Tower, 0.5));
     }
 
     #[test]

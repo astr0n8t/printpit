@@ -71,6 +71,18 @@ pub fn parse_placement(raw: &str) -> Result<Vec<Placed>, String> {
     Ok(placed)
 }
 
+/// Reads where the plate editor has the prime tower: `[x, y]`, or nothing.
+pub fn parse_tower(raw: &str) -> Result<Option<[f64; 2]>, String> {
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str::<[f64; 2]>(raw)
+        .ok()
+        .filter(|t| t.iter().all(|v| v.abs() < 1e5))
+        .map(Some)
+        .ok_or_else(|| "The layout can't be read. Reload the page.".into())
+}
+
 /// What a job was asked for. `None` means "as the process profile has it".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -93,6 +105,9 @@ pub struct SliceOptions {
     pub copies: Option<u32>,
     /// The layout from the plate editor. It says everything `arrange`, `orient` and `copies` would.
     pub placement: Option<Vec<Placed>>,
+    /// Where that layout has the prime tower's corner, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tower: Option<[f64; 2]>,
     /// The G-code's file name on the printer (from [`output_name`], decided at submit).
     pub output: Option<String>,
     /// The folder under `gcodes/` it goes to (the printer's setting at submit; `""` is the top
@@ -120,6 +135,7 @@ impl Default for SliceOptions {
             plate: 1,
             copies: None,
             placement: None,
+            tower: None,
             output: None,
             output_dir: None,
             replace: false,
@@ -259,6 +275,7 @@ impl OptionsForm {
             plate,
             copies,
             placement: None,
+            tower: None,
             output: None,
             output_dir: None,
             replace: false,
@@ -371,6 +388,7 @@ impl SliceOptions {
             project_settings: self.project_settings,
             copies: self.copies.unwrap_or(1),
             placement: self.placement.clone(),
+            tower: self.tower.filter(|_| self.placement.is_some()),
         }
     }
 
@@ -429,9 +447,10 @@ impl SliceOptions {
     }
 
     /// Uses a layout from the plate editor.
-    pub fn lay_out(&mut self, plate: u32, placed: Vec<Placed>) {
+    pub fn lay_out(&mut self, plate: u32, placed: Vec<Placed>, tower: Option<[f64; 2]>) {
         self.plate = plate;
         self.placement = Some(placed);
+        self.tower = tower;
         self.arrange = false;
         self.orient = false;
         self.copies = None;
@@ -714,14 +733,22 @@ mod tests {
         let mut o = form(&[("arrange", "on"), ("orient", "on"), ("copies", "3")])
             .parse(false)
             .unwrap();
-        o.lay_out(1, p);
+        o.lay_out(1, p, parse_tower("[20.5, -3]").unwrap());
         let w = o.worker();
+        assert_eq!(w.tower, Some([20.5, -3.0]));
         assert_eq!((w.arrange, w.orient, w.copies), (None, false, 1));
         assert_eq!(SliceOptions::from_json(&o.to_json()), o);
         assert_eq!(o.summary(), ["laid out by hand (2 objects)"]);
         // Without one the field isn't sent at all.
         let plain = serde_json::to_string(&SliceOptions::default().worker()).unwrap();
-        assert!(!plain.contains("placement"), "{plain}");
+        assert!(
+            !plain.contains("placement") && !plain.contains("tower"),
+            "{plain}"
+        );
+        assert_eq!(parse_tower(" "), Ok(None));
+        for bad in ["[1]", "[1,2,3]", "[1e9,0]", "{}", "null"] {
+            assert!(parse_tower(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

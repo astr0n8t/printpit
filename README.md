@@ -204,7 +204,7 @@ The tab lists recent bookings and why anything was skipped. If Spoolman is down,
 
 Upload an STL, 3MF, OBJ or STEP file, from your phone if you like. printpit slices it with [OrcaSlicer](https://github.com/OrcaSlicer/OrcaSlicer), puts the G-code on the printer (under `printpit/` by default; each printer's settings can pick another folder, or the top level for touchscreens that only look there), and starts the print if you ask it to. No desktop needed.
 
-OrcaSlicer is big, and model files are untrusted input, so it never runs inside printpit. It runs in a separate worker image, `printpit-slicer` (OrcaSlicer 2.5.1 behind a small HTTP API, about 445 MB, amd64 and arm64), that printpit reaches with a shared token. In the compose files the worker sits on an internal network that only printpit shares. It can't reach the internet or your printers, and it runs with a read-only root, a tmpfs for its work, no capabilities and CPU/memory limits. printpit itself only checks a model's size and type before passing it on.
+OrcaSlicer is big, and model files are untrusted input, so it never runs inside printpit. It runs in a separate worker image, `printpit-slicer` (OrcaSlicer 2.5.1 behind a small HTTP API, about 490 MB, amd64 and arm64), that printpit reaches with a shared token. In the compose files the worker sits on an internal network that only printpit shares. It can't reach the internet or your printers, and it runs with a read-only root, a tmpfs for its work, no capabilities and CPU/memory limits. printpit itself only checks a model's size and type before passing it on.
 
 **Turn it on** (the first build downloads ~200 MB of OrcaSlicer):
 

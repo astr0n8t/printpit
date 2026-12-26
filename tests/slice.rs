@@ -1194,6 +1194,10 @@ async fn a_model_is_laid_out_before_slicing() {
         let on = |v: &Value| (0.0..=200.0).contains(&v.as_f64().unwrap());
         assert!(on(&spot["x"]) && on(&spot["y"]), "{spot}");
     }
+    // What the editor needs to show a prime tower. This job has one filament, so it won't.
+    assert_eq!(scene["items"][3]["filaments"], serde_json::json!([1, 2]));
+    assert!(scene["tower"]["sizes"].is_array());
+    assert!(!res.body.contains("data-filaments"));
     // Opening it again reads the kept scene.
     s.c.get(&format!("/slice/jobs/{id}/scene")).await;
     assert_eq!(s.scenes(), 1);
@@ -1232,6 +1236,34 @@ async fn a_model_is_laid_out_before_slicing() {
     // A finished job can be laid out again.
     let page = s.c.get(&url).await.body;
     assert!(page.contains("data-plate=\"3\""), "{page}");
+    assert!(page.contains("data-tower=\"\""), "{page}");
+}
+
+#[tokio::test]
+async fn the_prime_tower_is_placed_too() {
+    let mut s = setup().await;
+    let (id, res) = s
+        .draft(&[("project_settings", "on")], "colours.3mf", PLATES)
+        .await;
+    assert!(res.body.contains(" data-filaments"), "{}", res.body);
+    let csrf = s.csrf.clone();
+    let url = format!("/slice/jobs/{id}/plate");
+    let placement = r#"[{"item":3,"x":90,"y":110,"rot":[1,0,0,0]}]"#;
+    for bad in ["[1]", "[1,2,3]", "[1e9,0]", "x"] {
+        let form = [("plate", "3"), ("placement", placement), ("tower", bad)];
+        let res = s.c.post_hx(&url, &csrf, &form).await;
+        assert!(res.body.contains("can&#39;t be read"), "{bad}: {}", res.body);
+    }
+    let form = [("plate", "3"), ("placement", placement), ("tower", "[20.5,30]")];
+    s.c.post_hx(&url, &csrf, &form).await;
+    let job = s.wait(id, JobStatus::Done).await;
+    assert!(
+        job.options_json.contains("\"tower\":[20.5,30.0]"),
+        "{}",
+        job.options_json
+    );
+    let page = s.c.get(&url).await.body;
+    assert!(page.contains("data-tower=\"[20.5,30]\""), "{page}");
 }
 
 #[tokio::test]

@@ -159,7 +159,7 @@ fn middle(pts: &[P2]) -> P2 {
 }
 
 /// Whether two polygons overlap by more than a shared edge.
-fn touches(a: &[P2], b: &[P2]) -> bool {
+pub(crate) fn touches(a: &[P2], b: &[P2]) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
     }
@@ -377,14 +377,7 @@ pub struct Fit {
 /// Fits plate `index` onto `bed`: keeps the project's layout if everything still lies on the bed,
 /// else lays the objects out again.
 pub fn fit(project: &Project, index: usize, bed: &Bed, rearrange: bool) -> Fit {
-    let plate = &project.plates[index];
-    let chosen: Vec<usize> = plate
-        .items
-        .iter()
-        .copied()
-        .filter(|i| project.items[*i].printable)
-        .take(MAX_PLACED)
-        .collect();
+    let chosen = printed(project, index);
     let feet: Vec<Footprint> = chosen
         .iter()
         .map(|i| {
@@ -444,8 +437,22 @@ pub fn fit(project: &Project, index: usize, bed: &Bed, rearrange: bool) -> Fit {
         }
     }
 
+    arranged(project, index, bed, None)
+}
+
+/// What plate `index` prints.
+fn printed(project: &Project, index: usize) -> Vec<usize> {
+    let on = project.plates[index].items.iter().copied();
+    on.filter(|i| project.items[*i].printable)
+        .take(MAX_PLACED)
+        .collect()
+}
+
+/// Lays plate `index` out afresh, around a box that's `taken`.
+pub(crate) fn arranged(project: &Project, index: usize, bed: &Bed, taken: Option<(P2, P2)>) -> Fit {
+    let chosen = printed(project, index);
     let (mut items, mut dropped) = (Vec::new(), Vec::new());
-    for (i, spot) in chosen.iter().zip(arrange(project, &chosen, bed)) {
+    for (i, spot) in chosen.iter().zip(arrange(project, &chosen, bed, taken)) {
         match spot {
             Some((p, rot)) => items.push(Placed {
                 item: *i,
@@ -465,7 +472,12 @@ pub fn fit(project: &Project, index: usize, bed: &Bed, rearrange: bool) -> Fit {
 
 /// Packs objects by their boxes around the middle of the bed, biggest first, turned a quarter only
 /// when they don't fit otherwise. The browser's "arrange" does the same (`static/js/plate.js`).
-fn arrange(project: &Project, items: &[usize], bed: &Bed) -> Vec<Option<(P2, Quat)>> {
+fn arrange(
+    project: &Project,
+    items: &[usize],
+    bed: &Bed,
+    around: Option<(P2, P2)>,
+) -> Vec<Option<(P2, Quat)>> {
     const QUARTER: Quat = [
         std::f64::consts::FRAC_1_SQRT_2,
         0.0,
@@ -505,7 +517,7 @@ fn arrange(project: &Project, items: &[usize], bed: &Bed) -> Vec<Option<(P2, Qua
     order.sort_by(|a, b| area(b).total_cmp(&area(a)));
 
     let mut out: Vec<Option<(P2, Quat)>> = vec![None; items.len()];
-    let mut taken: Vec<(P2, P2)> = Vec::new();
+    let mut taken: Vec<(P2, P2)> = around.into_iter().collect();
     for i in order {
         'turns: for (f, q) in &turned[i] {
             let Some((flo, fhi)) = bounds(&f.hull) else {
@@ -526,6 +538,9 @@ fn arrange(project: &Project, items: &[usize], bed: &Bed) -> Vec<Option<(P2, Qua
                 }
             }
         }
+    }
+    if around.is_some() {
+        return out;
     }
     // The group in the middle, if it can go there.
     let group: Vec<P2> = taken.iter().flat_map(|(a, b)| [*a, *b]).collect();
@@ -574,6 +589,8 @@ mod tests {
     /// Boxes of `size` with their middle at `at` on the source bed.
     fn project(src: Bed, boxes: &[(P3, P2)]) -> Project {
         Project {
+            config: Default::default(),
+            layer_height: None,
             bed: Some(src),
             printer: None,
             meshes: boxes.iter().map(|(s, _)| cuboid(*s)).collect(),
@@ -581,6 +598,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, (s, at))| Item {
+                    filaments: vec![1],
                     object: i.to_string(),
                     name: format!("box {i}"),
                     linear: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -590,6 +608,7 @@ mod tests {
                 })
                 .collect(),
             plates: vec![Plate {
+                filaments: Vec::new(),
                 id: 1,
                 name: String::new(),
                 items: (0..boxes.len()).collect(),

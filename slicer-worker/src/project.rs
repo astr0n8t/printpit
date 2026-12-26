@@ -5,12 +5,12 @@
 //! what it must (build items, the plates' object lists, the project's bed), so painted supports,
 //! seams, modifiers, per-object settings, variable layer heights and pauses all survive.
 //!
-//! Anything else (STL, STEP, OBJ, other programs' 3MFs) goes through Orca's own `--export-3mf` first,
+//! Anything else (STL, OBJ, STEP once converted, other programs' 3MFs) goes through Orca's own `--export-3mf` first,
 //! so there is one path. The files are untrusted: sizes are capped while unpacking, not from what
 //! the zip claims.
 
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use zip::ZipArchive;
 use zip::write::SimpleFileOptions;
 
-use crate::layout::{Bed, Placed, transform};
+use crate::layout::{Bed, P2, Placed, transform};
 use crate::library::Profile;
 
 const ROOT_MODEL: &str = "3D/3dmodel.model";
@@ -83,6 +83,8 @@ pub struct Item {
     /// Index into [`Project::meshes`].
     pub mesh: usize,
     pub printable: bool,
+    /// The filaments it's printed with, from 1, in the project's own settings.
+    pub filaments: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +93,8 @@ pub struct Plate {
     pub name: String,
     /// Indexes into [`Project::items`].
     pub items: Vec<usize>,
+    /// Filaments changed to at a certain height.
+    pub filaments: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -101,6 +105,10 @@ pub struct Project {
     pub meshes: Vec<Mesh>,
     pub items: Vec<Item>,
     pub plates: Vec<Plate>,
+    /// Its settings (`project_settings.config`).
+    pub config: Profile,
+    /// The thinnest layers any object asks for itself.
+    pub layer_height: Option<f64>,
 }
 
 /// What's wrong with the file, for the user.
@@ -216,6 +224,8 @@ fn matrix(e: &BytesStart<'_>) -> Result<(M3, [f64; 3])> {
 #[derive(Default)]
 struct Object {
     mesh: Mesh,
+    /// Filaments painted on it.
+    painted: BTreeSet<u32>,
     components: Vec<Component>,
 }
 
@@ -264,6 +274,11 @@ impl Models {
                         self.triangles += 1;
                         if self.triangles > MAX_TRIANGLES {
                             return Err(bad("the model has too many triangles"));
+                        }
+                        if e.attributes_raw().contains("paint_color")
+                            && let Some(p) = attr(e, "paint_color")
+                        {
+                            painted(&p, &mut o.painted);
                         }
                         o.mesh
                             .triangles
@@ -317,6 +332,27 @@ impl Models {
         let unit = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         self.collect(ROOT_MODEL, id, (unit, [0.0; 3]), parts, 0, &mut out)?;
         Ok(out)
+    }
+
+    /// Filaments painted on the object's parts.
+    fn painted(
+        &self,
+        path: &str,
+        id: &str,
+        parts: Option<&HashMap<String, String>>,
+        depth: usize,
+        out: &mut BTreeSet<u32>,
+    ) {
+        let Some(o) = self.objects.get(&(path.to_string(), id.to_string())) else {
+            return;
+        };
+        out.extend(&o.painted);
+        for c in &o.components {
+            let kind = parts.and_then(|p| p.get(&c.object));
+            if depth < MAX_DEPTH && kind.is_none_or(|k| k == "normal_part") {
+                self.painted(&c.path, &c.object, None, depth + 1, out);
+            }
+        }
     }
 
     fn collect(
@@ -378,11 +414,37 @@ impl Models {
     }
 }
 
+/// Adds the filaments in a triangle's `paint_color`: hex digits from the end, each either a split or
+/// a painted piece (`TriangleSelector::deserialize`).
+fn painted(code: &str, out: &mut BTreeSet<u32>) {
+    let mut digits = code.trim().bytes().rev().map(|b| (b as char).to_digit(16));
+    while let Some(Some(d)) = digits.next() {
+        if d & 3 != 0 {
+            continue;
+        }
+        let filament = match d >> 2 {
+            3 => match digits.next().flatten() {
+                Some(15) => digits.next().flatten().unwrap_or(0) + 18,
+                Some(n) => n + 3,
+                None => return,
+            },
+            n => n,
+        };
+        if filament > 0 {
+            out.insert(filament);
+        }
+    }
+}
+
 /// `Metadata/model_settings.config`: names, part kinds and which object is on which plate.
 #[derive(Default)]
 struct Settings {
     names: HashMap<String, String>,
     parts: HashMap<String, HashMap<String, String>>,
+    /// Each object's own settings.
+    options: HashMap<String, HashMap<String, String>>,
+    /// Which filament each printed part of an object has (0: the object's).
+    part_filaments: HashMap<String, Vec<u32>>,
     plates: Vec<SettingsPlate>,
 }
 
@@ -400,6 +462,7 @@ impl Settings {
         let mut r = Reader::from_reader(xml);
         let mut buf = Vec::new();
         let mut object: Option<String> = None;
+        let mut printed_part = false;
         let mut path: Vec<String> = Vec::new();
         loop {
             let ev = r.read_event_into(&mut buf)?;
@@ -413,6 +476,11 @@ impl Settings {
                             if let (Some(o), Some(id), Some(kind)) =
                                 (&object, attr(e, "id"), attr(e, "subtype"))
                             {
+                                // A modifier has no surface of its own but can change the filament.
+                                printed_part = matches!(kind.as_str(), "normal_part" | "modifier_part");
+                                if printed_part {
+                                    out.part_filaments.entry(o.clone()).or_default().push(0);
+                                }
                                 out.parts.entry(o.clone()).or_default().insert(id, kind);
                             }
                         }
@@ -436,6 +504,19 @@ impl Settings {
                                 (Some("object"), "name") => {
                                     if let Some(o) = &object {
                                         out.names.insert(o.clone(), v);
+                                    }
+                                }
+                                (Some("object"), _) => {
+                                    if let Some(o) = &object {
+                                        out.options.entry(o.clone()).or_default().insert(k, v);
+                                    }
+                                }
+                                (Some("part"), "extruder") if printed_part => {
+                                    let part = object
+                                        .as_ref()
+                                        .and_then(|o| out.part_filaments.get_mut(o)?.last_mut());
+                                    if let Some(p) = part {
+                                        *p = v.trim().parse().unwrap_or(0);
                                     }
                                 }
                                 (Some("plate"), "plater_id") => {
@@ -479,6 +560,110 @@ impl Settings {
     }
 }
 
+/// Filament changes that aren't in the objects' own settings.
+#[derive(Default)]
+struct Changes {
+    /// At a certain height, by plate number.
+    by_plate: HashMap<u32, Vec<u32>>,
+    /// For a range of heights of some object. Which one isn't looked up: every object is taken to
+    /// have them, which at worst keeps room for a tower that isn't needed.
+    ranges: BTreeSet<u32>,
+}
+
+fn tool_changes(xml: &[u8]) -> Result<HashMap<u32, Vec<u32>>> {
+    let mut out: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut plate = 1;
+    let (mut r, mut buf) = (Reader::from_reader(xml), Vec::new());
+    loop {
+        match r.read_event_into(&mut buf)? {
+            Event::Eof => return Ok(out),
+            Event::Start(e) | Event::Empty(e) => match local(&e) {
+                "plate_info" => plate = parse(&e, "id").unwrap_or(1),
+                "layer" if attr(&e, "gcode").as_deref() == Some("tool_change") => {
+                    out.entry(plate)
+                        .or_default()
+                        .extend(parse::<u32>(&e, "extruder").ok());
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+fn range_filaments(xml: &[u8]) -> Result<BTreeSet<u32>> {
+    let mut out = BTreeSet::new();
+    let mut inside = false;
+    let (mut r, mut buf) = (Reader::from_reader(xml), Vec::new());
+    loop {
+        match r.read_event_into(&mut buf)? {
+            Event::Eof => return Ok(out),
+            Event::Start(e) => {
+                inside = local(&e) == "option" && attr(&e, "opt_key").as_deref() == Some("extruder");
+            }
+            Event::Text(t) if inside => out.extend(t.trim().parse::<u32>().ok().filter(|n| *n > 0)),
+            Event::End(_) => inside = false,
+            _ => {}
+        }
+        buf.clear();
+    }
+}
+
+impl Settings {
+    /// The filaments an object is printed with (`PartPlate::get_extruders_under_cli`).
+    fn filaments(&self, models: &Models, object: &str, config: &Profile, changes: &Changes) -> Vec<u32> {
+        let own = self.options.get(object);
+        let global = |key: &str| match config.get(key) {
+            Some(Value::Array(a)) => a.first().and_then(Value::as_str),
+            v => v.and_then(Value::as_str),
+        };
+        let num = |v: Option<&str>| v.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0);
+        let ours = |key: &str| num(own.and_then(|o| o.get(key)).map(String::as_str));
+        // An object's own choice, else the project's.
+        let either = |key: &str| Some(ours(key)).filter(|v| *v > 0).unwrap_or(num(global(key)));
+
+        let main = ours("extruder").max(1);
+        let mut out = changes.ranges.clone();
+        models.painted(ROOT_MODEL, object, self.parts.get(object), 0, &mut out);
+        match self.part_filaments.get(object) {
+            Some(parts) if !parts.is_empty() => {
+                out.extend(parts.iter().map(|p| if *p > 0 { *p } else { main }));
+            }
+            _ => {
+                out.insert(main);
+            }
+        }
+        for key in [
+            "outer_wall_filament_id",
+            "inner_wall_filament_id",
+            "sparse_infill_filament_id",
+            "internal_solid_filament_id",
+            "top_surface_filament_id",
+            "bottom_surface_filament_id",
+        ] {
+            out.insert(either(key));
+        }
+        let asked = own.is_some_and(|o| o.contains_key("enable_support") || o.contains_key("raft_layers"));
+        let support = if asked {
+            ours("enable_support") + ours("raft_layers")
+        } else {
+            num(global("enable_support")) + num(global("raft_layers"))
+        };
+        if support > 0 {
+            out.insert(either("support_filament"));
+            out.insert(either("support_interface_filament"));
+        }
+        out.remove(&0);
+        // What the project has no filament for isn't used.
+        let known = match config.get("filament_colour") {
+            Some(Value::Array(a)) => a.len() as u32,
+            _ => 1,
+        };
+        out.into_iter().filter(|f| *f <= known.max(1)).collect()
+    }
+}
+
 /// Whether Orca treats the file as a project with plates (it goes by who wrote it), rather than as
 /// loose models.
 pub fn is_project(path: &Path) -> bool {
@@ -519,6 +704,17 @@ impl Project {
             .and_then(|raw| serde_json::from_slice(&raw).ok())
             .unwrap_or_default();
 
+        let changes = Changes {
+            by_plate: match read_config(&mut zip, LAYER_GCODE)? {
+                Some(raw) => tool_changes(&raw)?,
+                None => HashMap::new(),
+            },
+            ranges: match read_config(&mut zip, LAYER_RANGES)? {
+                Some(raw) => range_filaments(&raw)?,
+                None => BTreeSet::new(),
+            },
+        };
+
         let mut models = Models::default();
         let mut left = MAX_UNPACKED;
         for i in 0..zip.len() {
@@ -531,10 +727,10 @@ impl Project {
             models.read(&name, &mut xml)?;
             left = xml.into_inner().left;
         }
-        Self::build(models, settings, &config)
+        Self::build(models, settings, config, &changes)
     }
 
-    fn build(models: Models, settings: Settings, config: &Profile) -> Result<Self> {
+    fn build(models: Models, settings: Settings, config: Profile, changes: &Changes) -> Result<Self> {
         let mut meshes: Vec<Mesh> = Vec::new();
         let mut mesh_of: HashMap<&str, usize> = HashMap::new();
         let mut items = Vec::new();
@@ -553,7 +749,9 @@ impl Project {
                     meshes.len() - 1
                 }
             };
+            let filaments = settings.filaments(&models, &b.object, &config, changes);
             items.push(Item {
+                filaments,
                 object: b.object.clone(),
                 name: short(
                     settings.names.get(&b.object).map_or("", String::as_str),
@@ -588,8 +786,10 @@ impl Project {
                 let mut on: Vec<usize> = p.instances.iter().filter_map(|(o, n)| nth(o, *n)).collect();
                 on.sort_unstable();
                 on.dedup();
+                let id = if p.id > 0 { p.id } else { k as u32 + 1 };
                 Plate {
-                    id: if p.id > 0 { p.id } else { k as u32 + 1 },
+                    id,
+                    filaments: changes.by_plate.get(&id).cloned().unwrap_or_default(),
                     name: p.name.chars().filter(|c| !c.is_control()).take(80).collect(),
                     items: on,
                 }
@@ -600,6 +800,7 @@ impl Project {
                 id: 1,
                 name: String::new(),
                 items: (0..items.len()).collect(),
+                filaments: changes.by_plate.get(&1).cloned().unwrap_or_default(),
             });
         }
         plates.sort_by_key(|p| p.id);
@@ -607,7 +808,7 @@ impl Project {
             return Err(bad("the 3MF's plates aren't numbered 1, 2, 3, …"));
         }
         Ok(Self {
-            bed: Bed::from_profile(config),
+            bed: Bed::from_profile(&config),
             printer: config
                 .get("printer_settings_id")
                 .and_then(Value::as_str)
@@ -616,6 +817,13 @@ impl Project {
             meshes,
             items,
             plates,
+            layer_height: settings
+                .options
+                .values()
+                .filter_map(|o| o.get("layer_height")?.trim().parse::<f64>().ok())
+                .filter(|h| *h > 0.0)
+                .reduce(f64::min),
+            config,
         })
     }
 }
@@ -630,6 +838,8 @@ pub struct NewLayout<'a> {
     /// Keep the project's process and filaments. Otherwise there is exactly one filament (the
     /// job's), so everything is assigned to it: a printer with one tool must not get a `T1`.
     pub keep_settings: bool,
+    /// Where this plate's prime tower goes, if it has one.
+    pub tower: Option<P2>,
 }
 
 /// Writes `src` to `dest` with one plate laid out anew.
@@ -699,21 +909,11 @@ fn project_config(mut config: Profile, project: &Project, new: &NewLayout<'_>) -
             None => config.remove(key),
         };
     }
-    // The prime tower keeps its place relative to the middle, within the bed.
-    if let Some(old) = &project.bed {
-        for (axis, key) in ["wipe_tower_x", "wipe_tower_y"].into_iter().enumerate() {
-            let shift = new.bed.center()[axis] - old.center()[axis];
-            let (lo, hi) = (new.bed.bounds().0[axis] + 5.0, new.bed.bounds().1[axis] - 45.0);
-            if shift != 0.0
-                && let Some(Value::Array(a)) = config.get_mut(key)
-            {
-                for v in a.iter_mut() {
-                    let at = v.as_str().and_then(|s| s.trim().parse::<f64>().ok());
-                    if let Some(at) = at {
-                        *v = json!(format!("{:.3}", (at + shift).min(hi).max(lo)));
-                    }
-                }
-            }
+    // Only this plate is sliced, so the others' towers may be anywhere.
+    if let Some(at) = new.tower {
+        for (key, v) in ["wipe_tower_x", "wipe_tower_y"].into_iter().zip(at) {
+            let all = vec![json!(format!("{v:.3}")); project.plates.len()];
+            config.insert(key.into(), Value::Array(all));
         }
     }
     config
@@ -1166,6 +1366,7 @@ mod tests {
             bed: &bed,
             machine: &machine,
             keep_settings: false,
+            tower: None,
         };
         rewrite(&src, &dest, &project, &new).unwrap();
 
@@ -1192,15 +1393,34 @@ mod tests {
 
         // With the project's own settings, those stay; only the bed is ours.
         new.keep_settings = true;
+        new.tower = Some([12.5, 70.0]);
         rewrite(&src, &dest, &project, &new).unwrap();
         let config: Profile = serde_json::from_str(&entry(&dest, PROJECT_SETTINGS)).unwrap();
         assert_eq!(config["filament_type"].as_array().unwrap().len(), 4);
         assert_eq!(config["printable_area"], machine["printable_area"]);
         assert_eq!(config["bed_exclude_area"], json!(["0x0"]));
         let tower = |k: &str| config[k][1].as_str().unwrap().parse::<f64>().unwrap();
-        assert!((5.0..=75.0).contains(&tower("wipe_tower_x")) && tower("wipe_tower_y") == 75.0);
+        assert_eq!([tower("wipe_tower_x"), tower("wipe_tower_y")], [12.5, 70.0]);
         assert!(entry(&dest, "3D/Objects/object_4.model").contains("paint_color"));
         assert!(entry(&dest, MODEL_SETTINGS).contains(r#"key="extruder" value="2""#));
+    }
+
+    #[test]
+    fn filaments_in_use() {
+        let mut found = BTreeSet::new();
+        // Whole triangles: 1, 2, 3 and 18; then one split in two, painted 1 and 4.
+        for code in ["4", "8", "0C", "FC", "0FC", "1C41"] {
+            painted(code, &mut found);
+        }
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), [1, 2, 3, 4, 18]);
+        let xml = br#"<custom_gcodes_per_layer><plate><plate_info id="2"/>
+            <layer top_z="1" extruder="3" gcode="tool_change"/><layer extruder="1" gcode="M600"/></plate>
+            </custom_gcodes_per_layer>"#;
+        assert_eq!(tool_changes(xml).unwrap(), HashMap::from([(2, vec![3])]));
+        let xml =
+            br#"<objects><object id="1"><range min_z="0" max_z="2"><option opt_key="extruder">4</option>
+            <option opt_key="layer_height">0.1</option></range></object></objects>"#;
+        assert_eq!(range_filaments(xml).unwrap(), BTreeSet::from([4]));
     }
 
     #[test]
@@ -1227,6 +1447,7 @@ mod tests {
             bed: &bed,
             machine: &machine,
             keep_settings: false,
+            tower: None,
         };
         rewrite(&src, &dest, &project, &new).unwrap();
         let r = Project::read(&dest).unwrap();
@@ -1271,6 +1492,7 @@ mod tests {
                 bed: &bed,
                 machine: &machine,
                 keep_settings: false,
+                tower: None,
             },
         );
         let mut out = Vec::new();
@@ -1297,7 +1519,7 @@ mod tests {
     fn tiny(model: &str) -> std::result::Result<Project, ProjectError> {
         let mut m = Models::default();
         m.read(ROOT_MODEL, model.as_bytes())?;
-        Project::build(m, Settings::default(), &Profile::new())
+        Project::build(m, Settings::default(), Profile::new(), &Changes::default())
     }
 
     #[test]

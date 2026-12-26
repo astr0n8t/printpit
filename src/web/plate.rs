@@ -33,6 +33,9 @@ struct PlateTemplate {
     /// Where the editor starts, for its script.
     plate: u32,
     placement: String,
+    tower: String,
+    /// Keeps the project's filaments, so there may be a prime tower.
+    filaments: bool,
     copies: u32,
     arrange: bool,
     script: String,
@@ -101,6 +104,8 @@ pub(crate) async fn editor(
             .as_ref()
             .and_then(|p| serde_json::to_string(p).ok())
             .unwrap_or_default(),
+        tower: opts.tower.map(|[x, y]| format!("[{x},{y}]")).unwrap_or_default(),
+        filaments: opts.project_settings,
         copies: opts.copies.unwrap_or(1),
         arrange: opts.arrange,
         script: crate::web::assets::url("js/plate.js"),
@@ -113,13 +118,13 @@ pub(crate) async fn editor(
     page(hx, user, Tab::Slice, html)
 }
 
-/// Names a machine's bed, for the stored scene: a changed bed gets a new one.
-fn bed_key(machine: &Profile) -> String {
+/// Names what a stored scene depends on besides the model: the machine (its bed, and what decides
+/// the prime tower), and the scene's format, to be raised when `plate.js` needs something new in it.
+fn scene_key(machine: &Profile) -> String {
+    const FORMAT: &[u8] = b"2";
     let mut h = Sha256::new();
-    for key in ["printable_area", "bed_exclude_area", "printable_height"] {
-        h.update(machine.get(key).map(ToString::to_string).unwrap_or_default());
-        h.update([0]);
-    }
+    h.update(FORMAT);
+    h.update(serde_json::to_vec(machine).unwrap_or_default());
     hex::encode(&h.finalize()[..8])
 }
 
@@ -149,7 +154,7 @@ pub async fn scene(
             "This job's machine profile was deleted.".into(),
         ));
     };
-    let key = bed_key(&machine.settings);
+    let key = scene_key(&machine.settings);
     let bytes = match tokio::fs::read(s.storage.scene_path(id, &key)).await {
         Ok(b) => b,
         Err(_) => match s.client.scene(&machine.settings, &model).await {
@@ -189,6 +194,8 @@ pub struct LayoutForm {
     plate: String,
     #[serde(default)]
     placement: String,
+    #[serde(default)]
+    tower: String,
     start_print: Option<String>,
     replace: Option<String>,
 }
@@ -213,12 +220,14 @@ pub async fn slice(
         Ok(p) if is_3mf && (1..=PLATES).contains(&p) => p,
         _ => 1,
     };
-    let placed = match options::parse_placement(&f.placement) {
-        Ok(p) => p,
+    let layout = options::parse_placement(&f.placement)
+        .and_then(|placed| Ok((placed, options::parse_tower(&f.tower)?)));
+    let (placed, tower) = match layout {
+        Ok(l) => l,
         Err(e) => return editor(&state, hx, &user, &job, None, Some(e)).await,
     };
     let count = placed.len();
-    opts.lay_out(plate, placed);
+    opts.lay_out(plate, placed, tower);
 
     // The file may have appeared since the model was uploaded.
     opts.replace = f.replace.is_some();

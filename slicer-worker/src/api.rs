@@ -14,6 +14,7 @@
 //! `bad_request`, `too_large`, `busy`, `model`, `profile`, `timeout`, `resources`, `slicer`, `crashed`,
 //! `internal`.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +37,7 @@ use crate::layout::{self, Bed};
 use crate::library::{Kind, LibError, Library, Profile, text};
 use crate::orca::{self, Finished, Options, Running};
 use crate::project::{self, NewLayout, Project, ProjectError};
+use crate::tower::Tower;
 
 /// JSON parts (profiles) are a few hundred KB at most.
 const JSON_PART_MAX: usize = 8 * 1024 * 1024;
@@ -286,11 +288,13 @@ async fn scene(State(app): State<App>, mut multipart: Multipart) -> Result<Respo
         .take()
         .ok_or_else(|| ApiError::bad_request("no `machine` profile"))?;
     let bed = bed_of(&machine)?;
+    from_step(&app, dir.path(), &mut up.model).await?;
     let source = as_project(&app, dir.path(), &up.model).await?;
-    let body =
-        tokio::task::spawn_blocking(move || Project::read(&source).map(|p| crate::scene::encode(&p, &bed)))
-            .await
-            .map_err(|e| ApiError::internal("reading the model failed", e))??;
+    let body = tokio::task::spawn_blocking(move || {
+        Project::read(&source).map(|p| crate::scene::encode(&p, &bed, &machine, &app.library))
+    })
+    .await
+    .map_err(|e| ApiError::internal("reading the model failed", e))??;
     Ok(([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response())
 }
 
@@ -308,6 +312,48 @@ fn bed_of(machine: &Profile) -> Result<Bed, ApiError> {
             Vec::new(),
         )
     })
+}
+
+/// Turns a STEP model into an STL, in place of the upload. Anything else is left alone.
+async fn from_step(app: &AppState, dir: &Path, model: &mut String) -> Result<(), ApiError> {
+    if !orca::is_step(model) {
+        return Ok(());
+    }
+    let step = &app.config.step;
+    let args = [model.as_str(), orca::FROM_STEP].map(OsString::from);
+    let started = std::time::Instant::now();
+    let mut running = Running::spawn(step, dir, &args).map_err(|e| {
+        tracing::error!(error = %e, "cannot start the STEP converter");
+        let m = "this slicer worker can't convert STEP files; export the model as STL or 3MF instead";
+        ApiError::slicer("slicer", m, None, Vec::new())
+    })?;
+    let finished = running
+        .wait(CONVERT_TIMEOUT.min(app.config.timeout))
+        .await
+        .map_err(|e| ApiError::internal("waiting for the STEP converter failed", e))?;
+    drop(running);
+    let said = std::fs::read(dir.join(orca::STDIO)).unwrap_or_default();
+    let said = orca::scrub(&String::from_utf8_lossy(&said), dir, step);
+    let (kind, error) = match finished {
+        Finished::Exited(s) if s.success() => {
+            tracing::info!(secs = started.elapsed().as_secs_f32(), "converted a STEP file");
+            *model = orca::FROM_STEP.to_string();
+            return Ok(());
+        }
+        Finished::TimedOut => ("timeout", "converting the STEP file took too long".into()),
+        // It says why on its last line.
+        Finished::Exited(s) if s.code() == Some(2) && !said.is_empty() => {
+            ("model", said.last().cloned().unwrap_or_default())
+        }
+        Finished::Exited(s) => {
+            tracing::warn!(status = %s, "the STEP converter failed");
+            (
+                "crashed",
+                "the STEP file couldn't be converted (the converter crashed)".into(),
+            )
+        }
+    };
+    Err(ApiError::slicer(kind, error, None, said))
 }
 
 /// The model as an Orca project: itself if it is one, else converted by Orca.
@@ -353,7 +399,7 @@ async fn as_project(app: &AppState, dir: &Path, model: &str) -> Result<PathBuf, 
 /// Orca would move a project onto another bed itself, but then leaves out, silently, what hangs over
 /// the edge; and with one filament loaded it still changes tools for a multi-colour project.
 async fn lay_out(
-    app: &AppState,
+    app: &App,
     dir: &Path,
     model: &str,
     machine: &Profile,
@@ -362,6 +408,7 @@ async fn lay_out(
     let bed = bed_of(machine)?;
     let source = as_project(app, dir, model).await?;
     let (dest, machine, o) = (dir.join(orca::PLACED), machine.clone(), options.clone());
+    let app = app.clone();
     tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
         let refuse = |m: String| ApiError::slicer("model", m, None, Vec::new());
         let project = Project::read(&source)?;
@@ -373,10 +420,18 @@ async fn lay_out(
                 project.plates.len()
             )));
         };
+        // With one filament there's nothing to prime.
+        let tower = if o.project_settings {
+            Tower::new(&project, &machine, &bed, &app.library)
+        } else {
+            Tower::default()
+        };
+        let mut at = o.tower;
         let placed = match o.placement {
             Some(p) => p,
             None => {
-                let fit = layout::fit(&project, index, &bed, o.arrange == Some(true));
+                let (fit, spot) = tower.fit(&project, index, &bed, o.arrange == Some(true));
+                at = spot;
                 if fit.items.is_empty() && fit.dropped.is_empty() {
                     return Err(refuse(format!("plate {} is empty", plate.id)));
                 }
@@ -404,12 +459,14 @@ async fn lay_out(
             }
         };
         layout::check(&project, &placed, &bed).map_err(refuse)?;
+        let tower = tower.check(&project, index, &placed, &bed, at).map_err(refuse)?;
         let new = NewLayout {
             plate: o.plate,
             placed: &placed,
             bed: &bed,
             machine: &machine,
             keep_settings: o.project_settings,
+            tower,
         };
         Ok(project::rewrite(&source, &dest, &project, &new)?)
     })
@@ -452,6 +509,7 @@ async fn slice(State(app): State<App>, mut multipart: Multipart) -> Result<Respo
         mut options,
         mut model,
     } = up;
+    from_step(&app, dir.path(), &mut model).await?;
     if model.ends_with(".3mf") || options.placement.is_some() {
         model = lay_out(&app, dir.path(), &model, &machine, &mut options).await?;
     }

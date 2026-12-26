@@ -24,7 +24,7 @@ const DATA: &str = "data";
 const LOG_TAIL_LINES: usize = 40;
 const LOG_LINE_MAX: usize = 300;
 
-/// Model formats Orca reads, by extension.
+/// Model formats, by extension. STEP is converted first: only Orca's GUI reads it.
 pub const MODEL_EXTENSIONS: [&str; 5] = ["stl", "3mf", "obj", "step", "stp"];
 
 /// Per-slice switches. Settings themselves (layer height, infill, …) are already in the process
@@ -46,6 +46,8 @@ pub struct Options {
     /// Exactly what goes on the plate and where. Then nothing else is printed, and Orca neither
     /// arranges nor orients.
     pub placement: Option<Vec<Placed>>,
+    /// With a placement: the prime tower's corner. Without it a free place is found.
+    pub tower: Option<layout::P2>,
 }
 
 pub const MAX_COPIES: u32 = 50;
@@ -59,6 +61,7 @@ impl Default for Options {
             project_settings: false,
             copies: 1,
             placement: None,
+            tower: None,
         }
     }
 }
@@ -83,6 +86,11 @@ impl Options {
             }
             layout::validate(p)?;
         }
+        if let Some(t) = self.tower
+            && (self.placement.is_none() || !t.iter().all(|v| v.abs() < 1e5))
+        {
+            return Err("the prime tower has no usable position".into());
+        }
         Ok(())
     }
 }
@@ -91,6 +99,13 @@ impl Options {
 pub const PLACED: &str = "placed.3mf";
 /// What a model that isn't an Orca project is converted to, in [`OUT`].
 pub const CONVERTED: &str = "converted.3mf";
+
+/// What a STEP file is converted to (`docker/step2stl.cpp`).
+pub const FROM_STEP: &str = "model.stl";
+
+pub fn is_step(model: &str) -> bool {
+    model.ends_with(".step") || model.ends_with(".stp")
+}
 
 /// The command line that turns any model into an Orca project.
 pub fn convert_args(model: &str) -> Vec<OsString> {
@@ -157,7 +172,7 @@ pub fn args(model: &str, options: &Options, max_secs: u64) -> Vec<OsString> {
     a.into_iter().map(OsString::from).collect()
 }
 
-/// A running slicer. Dropping it kills the whole process group.
+/// A running slicer (or STEP converter). Dropping it kills the whole process group.
 pub struct Running {
     child: tokio::process::Child,
     pgid: Option<i32>,
@@ -169,14 +184,14 @@ pub enum Finished {
 }
 
 impl Running {
-    pub fn spawn(orca: &Path, dir: &Path, args: &[OsString]) -> std::io::Result<Self> {
+    pub fn spawn(program: &Path, dir: &Path, args: &[OsString]) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir.join(OUT))?;
         std::fs::create_dir_all(dir.join(DATA))?;
         let stdio = std::fs::File::create(dir.join(STDIO))?;
-        let mut cmd = tokio::process::Command::new(orca);
+        let mut cmd = tokio::process::Command::new(program);
         cmd.args(args)
             .current_dir(dir)
-            // Nothing from the worker's environment (the token!) reaches Orca.
+            // Nothing from the worker's environment (the token!) reaches it.
             .env_clear()
             .env("HOME", dir)
             .env("TMPDIR", dir)

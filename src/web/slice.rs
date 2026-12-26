@@ -920,6 +920,7 @@ pub async fn reslice(
     // The layout by hand stays, unless the form asks for another.
     if !opts.arrange && !opts.orient && opts.copies.is_none() && opts.plate == old.plate {
         opts.placement = old.placement;
+        opts.tower = old.tower;
     }
     if !store::retry(&state.db, id, &opts.to_json(), false).await? {
         return reply(

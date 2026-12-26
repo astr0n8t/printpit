@@ -11,6 +11,7 @@ pub mod library;
 pub mod orca;
 pub mod project;
 pub mod scene;
+pub mod tower;
 
 use std::io::IsTerminal;
 

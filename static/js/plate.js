@@ -5,6 +5,7 @@
 const MAX_PLACED = 64; // as the server's
 const GAP = 5; // mm between objects when arranging, as the worker's
 const SLACK = 0.02;
+const TOWER_GAP = 3; // mm round a prime tower the editor places, as the worker's
 const FOV = Math.tan((20 * Math.PI) / 180);
 
 // ── maths ───────────────────────────────────────────────────────────
@@ -112,6 +113,15 @@ const decode = (buf) => {
     m.tri = new Uint32Array(buf, at, m.triangles * 3);
     at += m.tri.byteLength;
   }
+  // A cube of 1 mm for the prime tower and its brim.
+  scene.cube = scene.meshes.length;
+  scene.meshes.push({
+    center: [0, 0, 0],
+    pos: new Float32Array([0, 1, 2, 3, 4, 5, 6, 7].flatMap((i) => [i & 1, (i >> 1) & 1, i >> 2])),
+    tri: new Uint32Array([
+      0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5,
+    ]),
+  });
   return scene;
 };
 
@@ -262,7 +272,7 @@ class View {
         ...t,
         1,
       ]);
-      gl.uniform3fv(this.solid.color, color(o.bad ? "--err" : o.selected ? "--accent" : o.clash ? "--warn" : "--info"));
+      gl.uniform3fv(this.solid.color, color(o.bad ? "--err" : o.selected ? "--accent" : o.clash ? "--warn" : o.color));
       const m = this.meshes[o.mesh];
       gl.bindVertexArray(m.vao);
       gl.drawElements(gl.TRIANGLES, m.n, gl.UNSIGNED_INT, 0);
@@ -273,8 +283,10 @@ class View {
 
 // ── the editor ──────────────────────────────────────────────────────
 class Obj {
+  color = "--info";
+
   constructor(scene, { item, x, y, rot }) {
-    Object.assign(this, { scene, item, x, y, mesh: scene.items[item].mesh });
+    Object.assign(this, { scene, item, x, y, mesh: scene.items[item]?.mesh ?? scene.cube });
     this.turn(rot);
   }
 
@@ -340,6 +352,53 @@ class Obj {
 
 const NO_TURN = [1, 0, 0, 0];
 
+/** A box standing at its corner `x`, `y`, turned about it. */
+class Block extends Obj {
+  color = "--dim";
+
+  constructor(scene, at, corner, size) {
+    super(scene, { item: null, x: at[0], y: at[1], rot: quat([0, 0, 1], scene.tower.angle) });
+    this.corner = corner;
+    this.m = this.m.map((r) => r.map((v, k) => v * size[k]));
+    this.height = size[2];
+  }
+
+  origin() {
+    const by = mul(matrix(this.rot), [this.corner, this.corner, 0]);
+    return [this.x + by[0], this.y + by[1], 0];
+  }
+
+  turn(rot) {
+    Object.assign(this, { rot, m: matrix(rot), c: [0, 0, 0], low: 0 });
+  }
+}
+
+/** The prime tower Orca prints beside a plate with several filaments (slicer-worker/src/tower.rs). */
+class Tower extends Block {
+  constructor(scene, at, [w, d, brim], height) {
+    super(scene, at, 0, [w, d, height]);
+    Object.assign(this, { w, d, brim });
+    this.hull = this.around(0);
+    this.box = box(this.hull);
+    this.skirt = new Block(scene, at, -brim, [w + 2 * brim, d + 2 * brim, 0.3]);
+  }
+
+  /** Its outline from its corner, brim included, `gap` wider. */
+  around(gap) {
+    const [a, x, y] = [-this.brim - gap, this.w + this.brim + gap, this.d + this.brim + gap];
+    return [[a, a], [x, a], [x, y], [a, y]].map((p) => mul(this.turned, [...p, 0]).slice(0, 2));
+  }
+
+  get turned() {
+    return matrix(this.rot);
+  }
+
+  parts() {
+    Object.assign(this.skirt, { x: this.x, y: this.y, bad: this.bad, selected: this.selected });
+    return [this, this.skirt];
+  }
+}
+
 class Editor {
   constructor(root, scene) {
     this.root = root;
@@ -348,6 +407,7 @@ class Editor {
     this.canvas = this.$("canvas");
     this.view = new View(this.canvas, scene);
     this.objects = [];
+    this.tower = null;
     this.selected = null;
     this.kept = new Map(); // what each plate looked like when another was picked
     this.pointers = new Map();
@@ -367,7 +427,7 @@ class Editor {
 
   // ── what's on the plate ──
   begin() {
-    const { plate, placement, copies } = this.root.dataset;
+    const { plate, placement, copies, tower } = this.root.dataset;
     const { plates, items } = this.scene;
     this.plate = plates.find((p) => p.id === Number(plate)) ?? plates[0];
     const select = this.$("#plate-pick");
@@ -382,6 +442,8 @@ class Editor {
     const saved = placement ? JSON.parse(placement) : [];
     if (saved.length && saved.every((p) => p.item < items.length)) {
       this.how = null;
+      this.towerAt = tower ? JSON.parse(tower) : null;
+      this.towerSet = !!tower;
       this.objects = saved.map((p) => new Obj(this.scene, p));
     } else {
       this.fit();
@@ -398,7 +460,10 @@ class Editor {
 
   /** The worker's own layout of the picked plate. */
   fit() {
-    const { items, dropped, how } = this.plate.fit;
+    const { fit, at } = this.towered() ?? this.plate;
+    const { items, dropped, how } = fit;
+    this.towerAt = at ?? null;
+    this.towerSet = false; // placed by hand, so left where it is
     this.how = how;
     this.dropped = dropped;
     this.selected = null;
@@ -406,7 +471,8 @@ class Editor {
   }
 
   pick(id) {
-    this.kept.set(this.plate.id, { objects: this.objects, how: this.how, dropped: this.dropped });
+    const { objects, how, dropped, towerAt, towerSet } = this;
+    this.kept.set(this.plate.id, { objects, how, dropped, towerAt, towerSet });
     this.plate = this.scene.plates.find((p) => p.id === id);
     const was = this.kept.get(id);
     this.selected = null;
@@ -415,8 +481,93 @@ class Editor {
     this.changed();
   }
 
+  // ── the prime tower ──
+  /** The worker's layout with a prime tower, for a job that keeps the project's filaments. */
+  towered() {
+    return "filaments" in this.root.dataset ? this.plate.towered : null;
+  }
+
+  /** `[width, depth, brim]` of the tower for what's on the plate now, or null. */
+  towerSize() {
+    const { sizes, step, alone, filament } = this.scene.tower;
+    const n = this.objects.length;
+    if (!("filaments" in this.root.dataset) || !sizes.length || !n || (alone && n > 1)) return null;
+    const used = new Set(this.plate.filaments);
+    for (const o of this.objects) for (const f of this.scene.items[o.item].filaments) used.add(f);
+    if (used.size > 1 && filament) used.add(filament);
+    this.used = used.size;
+    const row = sizes[used.size - 1];
+    const size = row?.[Math.min(row.length - 1, Math.ceil(this.tallest() / step - 1e-6))];
+    return size?.[0] > 0 ? size : null;
+  }
+
+  tallest() {
+    return Math.max(0, ...this.objects.map((o) => o.height));
+  }
+
+  /** The tower as it must be now. Unless it was put somewhere by hand, it gets out of the way. */
+  standTower() {
+    const size = this.towerSize();
+    const selected = this.selected && this.selected === this.tower;
+    const [lo, hi] = this.scene.tower.area ?? [];
+    if (!size) {
+      this.tower = null;
+      if (selected) this.selected = null;
+      return;
+    }
+    this.towerAt ??= this.plate.towered?.at ?? [lo[0], hi[1]];
+    const t = new Tower(this.scene, this.towerAt, size, this.tallest());
+    this.tower = t;
+    if (selected) this.selected = t;
+    if (!this.towerSet && !this.drag?.o) {
+      this.towerAt = this.towerSpot(t, this.towerAt, this.objects) ?? this.towerAt;
+      [t.x, t.y] = this.towerAt;
+    }
+  }
+
+  moveTower(x, y) {
+    Object.assign(this, { towerAt: [x, y], towerSet: true });
+  }
+
+  /** The free place nearest `want`, as `Tower::place`. */
+  towerSpot(t, want, objects) {
+    const [lo, hi] = this.scene.tower.area;
+    const size = [t.w, t.d];
+    const outlines = objects.map((o) => o.outline());
+    const range = [];
+    const near = [...want];
+    for (const k of [0, 1]) {
+      const [a, b] = [lo[k] + t.brim, hi[k] - t.brim - size[k]];
+      if (b < a - SLACK) return null;
+      const inset = Math.min(TOWER_GAP, Math.max(0, b - a) / 2);
+      range.push([a + inset, Math.max(a, b) - inset]);
+      if (want[k] < a || want[k] > Math.max(a, b)) near[k] = Math.min(range[k][1], Math.max(range[k][0], want[k]));
+    }
+    const clear = (hull, [x, y]) => {
+      const here = hull.map((p) => [p[0] + x, p[1] + y]);
+      return !outlines.some((o) => overlap(o, here));
+    };
+    if (this.holds(t, ...near) && clear(t.hull, near)) return near;
+    const wide = t.around(TOWER_GAP);
+    const b = this.bedBox;
+    const step = Math.max(1, Math.max(b[2] - b[0], b[3] - b[1]) / 150);
+    const along = ([from, to]) => {
+      const n = Math.max(0, Math.floor((to - from) / step));
+      return [...Array.from({ length: n + 1 }, (_, i) => from + i * step), to];
+    };
+    const [xs, ys] = range.map(along);
+    const off = (p) => (p[0] - near[0]) ** 2 + (p[1] - near[1]) ** 2;
+    const spots = xs.flatMap((x) => ys.map((y) => [x, y])).sort((p, q) => off(p) - off(q));
+    return spots.find((p) => clear(wide, p) && this.holds(t, ...p)) ?? null;
+  }
+
   holds(o, x = o.x, y = o.y) {
     const { shape, exclude, height } = this.scene.bed;
+    if (o instanceof Tower) {
+      const [lo, hi] = this.scene.tower.area;
+      const ends = [[x, o.w], [y, o.d]];
+      if (ends.some(([v, w], k) => v - o.brim < lo[k] - SLACK || v + w + o.brim > hi[k] + SLACK)) return false;
+    }
     const pts = o.outline(x, y);
     return (
       o.height <= height + SLACK &&
@@ -467,8 +618,28 @@ class Editor {
 
   /** Packs everything around the middle, biggest first. What has no room is left beside the bed. */
   arrange() {
+    this.towerSet = false;
+    this.towerAt = this.towered()?.at ?? this.towerAt;
+    this.pack([]);
+    const size = this.towerSize();
+    if (!size) return;
+    const [lo, hi] = this.scene.tower.area;
+    const t = new Tower(this.scene, [0, 0], size, this.tallest());
+    const want = this.towerAt ?? [lo[0], hi[1]];
+    if (this.towerSpot(t, want, this.objects)) return;
+    // No room left for the prime tower: the objects go around it.
+    for (const corner of [want, lo, hi, [lo[0], hi[1]], [hi[0], lo[1]]]) {
+      const at = this.towerSpot(t, corner, []);
+      if (!at) return;
+      [t.x, t.y] = this.towerAt = at;
+      if (this.pack([Editor.at(t)])) return;
+    }
+  }
+
+  /** False: something had no room. */
+  pack(around) {
     const area = (o) => (o.box[2] - o.box[0]) * (o.box[3] - o.box[1]);
-    const taken = [];
+    const taken = [...around];
     const placed = [];
     let beside = this.bedBox[2] + GAP;
     for (const o of [...this.objects].sort((a, b) => area(b) - area(a))) {
@@ -481,6 +652,7 @@ class Editor {
         beside += o.box[2] - o.box[0] + GAP;
       }
     }
+    if (around.length) return placed.length === this.objects.length;
     const g = box(taken.flatMap((t) => [[t[0], t[1]], [t[2], t[3]]]));
     const by = [this.mid[0] - (g[0] + g[2]) / 2, this.mid[1] - (g[1] + g[3]) / 2];
     if (placed.length && placed.every((o) => this.holds(o, o.x + by[0], o.y + by[1]))) {
@@ -489,12 +661,13 @@ class Editor {
         o.y += by[1];
       }
     }
+    return placed.length === this.objects.length;
   }
 
   add(item, rot = NO_TURN) {
     if (this.objects.length >= MAX_PLACED) return;
     const o = new Obj(this.scene, { item, x: this.mid[0], y: this.mid[1], rot });
-    this.settle(o, this.objects.map(Editor.at));
+    this.settle(o, [...this.objects, ...(this.tower ? [this.tower] : [])].map(Editor.at));
     this.objects.push(o);
     this.selected = o;
     this.changed();
@@ -509,6 +682,7 @@ class Editor {
   // ── the page around it ──
   changed() {
     const { bed, source, items, plates } = this.scene;
+    this.standTower();
     for (const o of this.objects) {
       o.bad = !this.holds(o);
       o.clash = false;
@@ -520,6 +694,13 @@ class Editor {
         if (overlap(outlines[i], outlines[j])) a.clash = this.objects[j].clash = true;
       }
     });
+
+    const t = this.tower;
+    const inTower = t ? this.objects.filter((_, i) => overlap(outlines[i], t.outline())) : [];
+    if (t) {
+      t.selected = t === this.selected;
+      t.bad = inTower.length > 0 || !this.holds(t);
+    }
 
     const notes = [];
     const names = (list) => [...new Set(list)].map((i) => this.name(i)).join(", ");
@@ -541,6 +722,15 @@ class Editor {
     if (off.length) notes.push(["err", `Not fully on the plate: ${names(off.map((o) => o.item))}.`]);
     const clash = this.objects.filter((o) => o.clash);
     if (clash.length) notes.push(["warn", `Overlapping: ${names(clash.map((o) => o.item))}.`]);
+    if (t) {
+      const mm = [t.w, t.d].map((v) => Math.round(v + 2 * t.brim)).join("×");
+      const [lo, hi] = this.scene.tower.area;
+      const fits = [t.w, t.d].every((v, k) => v + 2 * t.brim <= hi[k] - lo[k] + SLACK);
+      if (!fits) notes.push(["err", `The prime tower (${mm} mm) doesn't fit on this bed.`]);
+      else if (inTower.length) notes.push(["err", `The prime tower (${mm} mm) needs a free place, but overlaps ${names(inTower.map((o) => o.item))}. Drag it clear, or arrange.`]);
+      else if (t.bad) notes.push(["err", "The prime tower isn't fully on the plate."]);
+      else notes.push(["info", `This plate changes between ${this.used} filaments, so a prime tower (about ${mm} mm, in grey) is printed beside it. Drag it where you like.`]);
+    }
     if (!this.objects.length) notes.push(["warn", "Nothing is on the plate. Tick an object to print it."]);
     if (this.objects.length >= MAX_PLACED) notes.push(["warn", `${MAX_PLACED} objects is the most one job takes.`]);
     const list = notes.map(([cls, text]) => {
@@ -560,7 +750,7 @@ class Editor {
       });
     const mine = this.plate.items;
     const rest = items.map((_, i) => i).filter((i) => !mine.includes(i));
-    this.fill(this.$("[data-objects]"), rows(mine));
+    this.fill(this.$("[data-objects]"), [...rows(mine), ...(t ? [this.towerRow()] : [])]);
     this.$("[data-others]").hidden = !rest.length;
     this.$("[data-others] summary").textContent = plates.length > 1 ? "from other plates" : "beside the plate";
     this.fill(this.$("[data-others] ul"), rows(rest));
@@ -573,7 +763,8 @@ class Editor {
     form.elements.placement.value = JSON.stringify(
       this.objects.map((o) => ({ item: o.item, x: n(o.x, 4), y: n(o.y, 4), rot: o.rot.map((v) => n(v, 9)) })),
     );
-    form.querySelector("button.primary").disabled = !this.objects.length || this.objects.some((o) => o.bad);
+    form.elements.tower.value = t ? JSON.stringify([n(t.x, 3), n(t.y, 3)]) : "";
+    form.querySelector("button.primary").disabled = !this.objects.length || t?.bad || this.objects.some((o) => o.bad);
     this.redraw();
   }
 
@@ -601,6 +792,17 @@ class Editor {
     return li;
   }
 
+  towerRow() {
+    const li = document.createElement("li");
+    const name = document.createElement("button");
+    name.type = "button";
+    name.textContent = "prime tower";
+    name.ariaPressed = String(this.tower.selected);
+    name.addEventListener("click", () => this.select(this.tower));
+    li.append(name);
+    return li;
+  }
+
   select(o) {
     this.selected = o;
     this.changed();
@@ -610,7 +812,9 @@ class Editor {
     const o = this.selected;
     const set = this.$("[data-selected]");
     set.disabled = !o;
-    set.querySelector("legend").textContent = o ? this.name(o.item) : "nothing selected";
+    set.querySelector("legend").textContent = !o ? "nothing selected" : o === this.tower ? "prime tower" : this.name(o.item);
+    // It only moves.
+    for (const b of set.querySelectorAll("[data-step], [data-do]")) b.disabled = !!o && o === this.tower && b.dataset.do !== "centre";
     const mm = o && [o.box[2] - o.box[0], o.box[3] - o.box[1], o.height].map((v) => v.toFixed(1));
     this.$("[data-size]").textContent = o ? `${mm.join(" × ")} mm` : "Tap an object, or its name.";
     for (const k of ["x", "y"]) {
@@ -622,7 +826,7 @@ class Editor {
   redraw() {
     this.frame ??= requestAnimationFrame(() => {
       this.frame = null;
-      if (!this.quit.signal.aborted) this.view.draw(this.objects);
+      if (!this.quit.signal.aborted) this.view.draw([...this.objects, ...(this.tower?.parts() ?? [])]);
     });
   }
 
@@ -640,10 +844,12 @@ class Editor {
       Object.assign(this.view, { zoom: 1, target: [...this.mid, 0] });
       return this.redraw();
     }
+    if (o && o === this.tower && axis) return;
     if (what === "arrange") this.arrange();
     else if (what === "reset") this.fit();
     else if (!o) return;
     else if (axis && what.length === 2) return this.turnBy(axis, what[1] === "+" ? step : -step);
+    else if (what === "centre" && o === this.tower) this.moveTower(...this.mid.map((m, i) => m - (o.box[i] + o.box[i + 2]) / 2));
     else if (what === "centre") [o.x, o.y] = this.mid.map((m, i) => m - (o.box[i] + o.box[i + 2]) / 2);
     else if (what === "unturn") o.turn(NO_TURN);
     else if (what === "copy") return this.add(o.item, o.rot);
@@ -664,7 +870,8 @@ class Editor {
       this.$(`[data-pos="${k}"]`).addEventListener("input", (e) => {
         const v = e.target.valueAsNumber;
         if (!this.selected || !Number.isFinite(v) || Math.abs(v) >= 1e5) return;
-        this.selected[k] = v;
+        if (this.selected === this.tower) this.moveTower(...["x", "y"].map((j) => (j === k ? v : this.tower[j])));
+        else this.selected[k] = v;
         this.changed();
       }, on);
     }
@@ -676,10 +883,12 @@ class Editor {
       const by = e.shiftKey ? 10 : 1;
       const move = { ArrowLeft: [-by, 0], ArrowRight: [by, 0], ArrowUp: [0, by], ArrowDown: [0, -by] }[e.key];
       if (move) {
-        this.selected.x += move[0];
-        this.selected.y += move[1];
+        const o = this.selected;
+        if (o === this.tower) this.moveTower(o.x + move[0], o.y + move[1]);
+        else [o.x, o.y] = [o.x + move[0], o.y + move[1]];
         this.changed();
-      } else if (e.key === "[" || e.key === "]") this.turnBy([0, 0, 1], e.key === "[" ? 5 : -5);
+      } else if (this.selected === this.tower) return;
+      else if (e.key === "[" || e.key === "]") this.turnBy([0, 0, 1], e.key === "[" ? 5 : -5);
       else if (e.key === "Delete" || e.key === "Backspace") this.remove(this.selected);
       else return;
       e.preventDefault();
@@ -697,7 +906,7 @@ class Editor {
   under(e) {
     const ray = this.view.ray(e);
     let best = null;
-    for (const o of this.objects) {
+    for (const o of [...this.objects, ...(this.tower ? [this.tower] : [])]) {
       const hit = o.hit(ray);
       if (hit && (!best || hit.t < best.t)) best = { ...hit, o };
     }
@@ -752,13 +961,13 @@ class Editor {
       }
       const o = hit.o;
       const lay = this.$("[data-lay]");
-      if (lay.checked) {
+      if (lay.checked && o !== this.tower) {
         lay.checked = false;
         this.selected = o;
         this.layOn(o, hit.normal);
         return;
       }
-      this.drag = { o, z: hit.z, grab: this.onPlane(e, hit.z), x: o.x, y: o.y, rot: o.rot };
+      this.drag = { o, tower: o === this.tower, z: hit.z, grab: this.onPlane(e, hit.z), x: o.x, y: o.y, rot: o.rot };
       this.select(o);
     }, on);
     canvas.addEventListener("pointermove", (e) => {
@@ -787,7 +996,9 @@ class Editor {
       const from = this.drag?.from;
       // A tap on the background selects nothing.
       if (from && e.type === "pointerup" && Math.hypot(e.clientX - from[0], e.clientY - from[1]) < 4) this.select(null);
+      const moved = this.drag?.o;
       this.drag = null;
+      if (moved && this.tower) this.changed(); // the tower may have to get out of its way
     };
     canvas.addEventListener("pointerup", up, on);
     canvas.addEventListener("pointercancel", up, on);
@@ -797,7 +1008,7 @@ class Editor {
     const { o, z, grab, x, y, rot } = this.drag;
     const p = this.onPlane(e, z);
     if (!p || !grab) return;
-    if (this.$("[data-turn]").checked) {
+    if (this.$("[data-turn]").checked && !this.drag.tower) {
       const angle = (q) => (Math.atan2(q[1] - y, q[0] - x) * 180) / Math.PI;
       const by = Math.round((angle(p) - angle(grab)) / 5) * 5; // 5° steps
       if (by === this.drag.by) return;
@@ -806,8 +1017,12 @@ class Editor {
     } else {
       const [, , w, d] = this.bedBox;
       const near = (v, k, span) => Math.min(this.mid[k] + span, Math.max(this.mid[k] - span, v));
-      o.x = near(x + p[0] - grab[0], 0, (w - this.bedBox[0]) * 1.2);
-      o.y = near(y + p[1] - grab[1], 1, (d - this.bedBox[1]) * 1.2);
+      const to = [
+        near(x + p[0] - grab[0], 0, (w - this.bedBox[0]) * 1.2),
+        near(y + p[1] - grab[1], 1, (d - this.bedBox[1]) * 1.2),
+      ];
+      if (this.drag.tower) this.moveTower(...to);
+      else [o.x, o.y] = to;
     }
     this.changed();
   }

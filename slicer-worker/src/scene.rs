@@ -10,15 +10,18 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use crate::layout::{Bed, fit};
+use crate::library::{Library, Profile};
 use crate::project::{Mesh, Project};
+use crate::tower::Tower;
 
 /// Triangles across all meshes: smooth on a phone, a few MB.
 const MAX_SHOWN: usize = 240_000;
 /// Every mesh keeps about this many however many there are.
 const MIN_PER_MESH: usize = 400;
 
-/// The scene for `project` on `bed`.
-pub fn encode(project: &Project, bed: &Bed) -> Vec<u8> {
+/// The scene for `project` on `machine`'s bed.
+pub fn encode(project: &Project, bed: &Bed, machine: &Profile, library: &Library) -> Vec<u8> {
+    let tower = Tower::new(project, machine, bed, library);
     let total: usize = project.meshes.iter().map(|m| m.triangles.len()).sum();
     let shown: Vec<Mesh> = project
         .meshes
@@ -45,13 +48,21 @@ pub fn encode(project: &Project, bed: &Bed) -> Vec<u8> {
             "mesh": i.mesh,
             "linear": i.linear,
             "printable": i.printable,
+            "filaments": i.filaments,
         })).collect::<Vec<_>>(),
-        "plates": project.plates.iter().enumerate().map(|(k, p)| json!({
-            "id": p.id,
-            "name": p.name,
-            "items": p.items,
-            "fit": fit(project, k, bed, false),
-        })).collect::<Vec<_>>(),
+        // Only for a job that keeps the project's filaments.
+        "tower": tower,
+        "plates": project.plates.iter().enumerate().map(|(k, p)| {
+            let (around, at) = tower.fit(project, k, bed, false);
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "items": p.items,
+                "filaments": p.filaments,
+                "fit": fit(project, k, bed, false),
+                "towered": at.map(|at| json!({ "fit": around, "at": at })),
+            })
+        }).collect::<Vec<_>>(),
     });
     let mut text = head.to_string().into_bytes();
     text.resize(text.len().next_multiple_of(4), b' ');

@@ -107,6 +107,9 @@ pub struct WorkerOptions {
     /// Exactly what goes where. Left out when there's none, so an older worker still slices.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placement: Option<Vec<super::options::Placed>>,
+    /// The prime tower's corner, with a placement. Left out when there's none, too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tower: Option<[f64; 2]>,
 }
 
 fn one_or_none(n: &u32) -> bool {

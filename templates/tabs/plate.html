@@ -1,4 +1,4 @@
-<section class="panel" data-script="{{ script }}" data-scene="/slice/jobs/{{ id }}/scene" data-model="{{ model }}" data-plate="{{ plate }}" data-placement="{{ placement }}" data-copies="{{ copies }}"{% if arrange %} data-arrange{% endif %}>
+<section class="panel" data-script="{{ script }}" data-scene="/slice/jobs/{{ id }}/scene" data-model="{{ model }}" data-plate="{{ plate }}" data-placement="{{ placement }}" data-tower="{{ tower }}" data-copies="{{ copies }}"{% if filaments %} data-filaments{% endif %}{% if arrange %} data-arrange{% endif %}>
   <h2 class="panel-title">lay out {{ model }}</h2>
 {%- if let Some(n) = notice %}
   <p class="ok" role="status">✓ {{ n }}</p>
@@ -64,6 +64,7 @@
   <form hx-post="/slice/jobs/{{ id }}/plate" hx-target="#main" hx-disabled-elt="find button">
     <input type="hidden" name="plate">
     <input type="hidden" name="placement">
+    <input type="hidden" name="tower">
 {%- if let Some(r) = replace %}
     <div class="field"><label><input type="checkbox" name="replace"{% if *r %} checked{% endif %}>replace a file with the same name on the printer</label></div>
 {%- endif %}
