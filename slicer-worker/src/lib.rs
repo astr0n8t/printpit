@@ -6,8 +6,11 @@ pub mod bed;
 pub mod config;
 pub mod gcode;
 pub mod healthcheck;
+pub mod layout;
 pub mod library;
 pub mod orca;
+pub mod project;
+pub mod scene;
 
 use std::io::IsTerminal;
 

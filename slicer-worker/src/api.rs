@@ -6,6 +6,7 @@
 //! GET  /v1/vendors/{vendor}                  that vendor's selectable machines/processes/filaments
 //! GET  /v1/profiles/{kind}/{vendor}/{name}   one system profile, flattened
 //! POST /v1/profiles/resolve                  {presets: [...]} → user presets, flattened
+//! POST /v1/scene                             multipart (machine, model) → what the plate editor shows
 //! POST /v1/slice                             multipart → G-code (stats in X-Slice-* headers)
 //! ```
 //!
@@ -13,8 +14,9 @@
 //! `bad_request`, `too_large`, `busy`, `model`, `profile`, `timeout`, `resources`, `slicer`, `crashed`,
 //! `internal`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -30,8 +32,10 @@ use tokio::sync::Semaphore;
 
 use crate::config::Config;
 use crate::gcode;
+use crate::layout::{self, Bed};
 use crate::library::{Kind, LibError, Library, Profile, text};
 use crate::orca::{self, Finished, Options, Running};
+use crate::project::{self, NewLayout, Project, ProjectError};
 
 /// JSON parts (profiles) are a few hundred KB at most.
 const JSON_PART_MAX: usize = 8 * 1024 * 1024;
@@ -39,6 +43,8 @@ const OPTIONS_MAX: usize = 64 * 1024;
 const RESOLVE_BODY_MAX: usize = 32 * 1024 * 1024;
 /// How long printpit should wait before retrying a busy worker.
 const RETRY_AFTER_SECS: u64 = 5;
+/// Converting a model to a project is quick, except for a big STEP file.
+const CONVERT_TIMEOUT: Duration = Duration::from_secs(180);
 
 pub type App = Arc<AppState>;
 
@@ -49,6 +55,8 @@ pub struct AppState {
     pub orca: Result<String, String>,
     /// One slice at a time.
     slot: Arc<Semaphore>,
+    /// And one model being opened for the plate editor, which mustn't wait for a long slice.
+    scene_slot: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -58,6 +66,7 @@ impl AppState {
             library,
             orca,
             slot: Arc::new(Semaphore::new(1)),
+            scene_slot: Arc::new(Semaphore::new(1)),
         })
     }
 }
@@ -73,6 +82,7 @@ pub fn router(app: App) -> Router {
             post(resolve).layer(DefaultBodyLimit::max(RESOLVE_BODY_MAX)),
         )
         // The model's own limit is enforced while streaming it to disk.
+        .route("/v1/scene", post(scene).layer(DefaultBodyLimit::disable()))
         .route("/v1/slice", post(slice).layer(DefaultBodyLimit::disable()))
         .fallback(|| async { ApiError::new(StatusCode::NOT_FOUND, "not_found", "no such route") })
         .layer(middleware::from_fn_with_state(app.clone(), require_token))
@@ -169,6 +179,12 @@ impl From<LibError> for ApiError {
     }
 }
 
+impl From<ProjectError> for ApiError {
+    fn from(e: ProjectError) -> Self {
+        Self::slicer("model", e.to_string(), None, Vec::new())
+    }
+}
+
 impl From<axum::extract::multipart::MultipartError> for ApiError {
     fn from(e: axum::extract::multipart::MultipartError) -> Self {
         Self::bad_request(format!("malformed upload: {}", e.body_text()))
@@ -251,6 +267,159 @@ async fn resolve(State(app): State<App>, body: axum::body::Bytes) -> Result<Json
     Ok(Json(json!({ "results": results })))
 }
 
+/// `POST /v1/scene`: the model as the plate editor shows it, fitted to the machine's bed.
+async fn scene(State(app): State<App>, mut multipart: Multipart) -> Result<Response, ApiError> {
+    let _permit = app.scene_slot.clone().try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "already opening another model; retry later",
+        )
+    })?;
+    let dir = tempfile::Builder::new()
+        .prefix("scene-")
+        .tempdir_in(&app.config.work_dir)
+        .map_err(|e| ApiError::internal("cannot create a work dir", e))?;
+    let mut up = read_parts(&mut multipart, dir.path(), app.config.max_model_bytes).await?;
+    let machine = up
+        .machine
+        .take()
+        .ok_or_else(|| ApiError::bad_request("no `machine` profile"))?;
+    let bed = bed_of(&machine)?;
+    let source = as_project(&app, dir.path(), &up.model).await?;
+    let body =
+        tokio::task::spawn_blocking(move || Project::read(&source).map(|p| crate::scene::encode(&p, &bed)))
+            .await
+            .map_err(|e| ApiError::internal("reading the model failed", e))??;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response())
+}
+
+fn bed_of(machine: &Profile) -> Result<Bed, ApiError> {
+    if !machine.contains_key("printable_area") {
+        // Orca's default for a machine that doesn't say.
+        let square = json!({"printable_area": ["0x0", "200x0", "200x200", "0x200"]});
+        return Ok(Bed::from_profile(square.as_object().expect("an object")).expect("a bed"));
+    }
+    Bed::from_profile(machine).ok_or_else(|| {
+        ApiError::slicer(
+            "profile",
+            "the machine profile has no usable printable area",
+            None,
+            Vec::new(),
+        )
+    })
+}
+
+/// The model as an Orca project: itself if it is one, else converted by Orca.
+async fn as_project(app: &AppState, dir: &Path, model: &str) -> Result<PathBuf, ApiError> {
+    let path = dir.join(model);
+    if model.ends_with(".3mf") {
+        let p = path.clone();
+        let is = tokio::task::spawn_blocking(move || project::is_project(&p)).await;
+        if is.unwrap_or(false) {
+            return Ok(path);
+        }
+    }
+    let mut running = Running::spawn(&app.config.orca, dir, &orca::convert_args(model))
+        .map_err(|e| ApiError::internal("cannot start the slicer", e))?;
+    let finished = running
+        .wait(CONVERT_TIMEOUT.min(app.config.timeout))
+        .await
+        .map_err(|e| ApiError::internal("waiting for the slicer failed", e))?;
+    drop(running);
+    let out = dir.join(orca::OUT).join(orca::CONVERTED);
+    let failed = match finished {
+        Finished::TimedOut => Some(("timeout", "opening the model took too long".to_string(), None)),
+        Finished::Exited(_) => match orca::read_result(dir) {
+            Some(r) if r.return_code != 0 => Some((
+                orca::classify(r.return_code),
+                r.error_string.trim().to_string(),
+                Some(r.return_code),
+            )),
+            _ if !out.is_file() => Some(("model", "the slicer can't open this model".to_string(), None)),
+            _ => None,
+        },
+    };
+    if let Some((kind, error, code)) = failed {
+        let tail = orca::log_tail(dir, &app.config.orca);
+        return Err(ApiError::slicer(kind, error, code, tail));
+    }
+    Ok(out)
+}
+
+/// Puts the job's layout in the project: the one asked for, or the chosen plate fitted to this
+/// printer's bed. Returns the file to slice.
+///
+/// Orca would move a project onto another bed itself, but then leaves out, silently, what hangs over
+/// the edge; and with one filament loaded it still changes tools for a multi-colour project.
+async fn lay_out(
+    app: &AppState,
+    dir: &Path,
+    model: &str,
+    machine: &Profile,
+    options: &mut Options,
+) -> Result<String, ApiError> {
+    let bed = bed_of(machine)?;
+    let source = as_project(app, dir, model).await?;
+    let (dest, machine, o) = (dir.join(orca::PLACED), machine.clone(), options.clone());
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let refuse = |m: String| ApiError::slicer("model", m, None, Vec::new());
+        let project = Project::read(&source)?;
+        let index = o.plate as usize - 1;
+        let Some(plate) = project.plates.get(index) else {
+            return Err(refuse(format!(
+                "there's no plate {} in this project (it has {})",
+                o.plate,
+                project.plates.len()
+            )));
+        };
+        let placed = match o.placement {
+            Some(p) => p,
+            None => {
+                let fit = layout::fit(&project, index, &bed, o.arrange == Some(true));
+                if fit.items.is_empty() && fit.dropped.is_empty() {
+                    return Err(refuse(format!("plate {} is empty", plate.id)));
+                }
+                if !fit.dropped.is_empty() {
+                    let names: Vec<&str> = fit
+                        .dropped
+                        .iter()
+                        .take(5)
+                        .map(|i| project.items[*i].name.as_str())
+                        .collect();
+                    let [w, d] = bed.size();
+                    return Err(refuse(format!(
+                        "plate {} doesn't fit this printer's {w:.0} × {d:.0} mm plate: no room for {}{}. \
+                         Lay it out on the plate to choose what to print.",
+                        plate.id,
+                        names.join(", "),
+                        if fit.dropped.len() > names.len() {
+                            ", …"
+                        } else {
+                            ""
+                        }
+                    )));
+                }
+                fit.items
+            }
+        };
+        layout::check(&project, &placed, &bed).map_err(refuse)?;
+        let new = NewLayout {
+            plate: o.plate,
+            placed: &placed,
+            bed: &bed,
+            machine: &machine,
+            keep_settings: o.project_settings,
+        };
+        Ok(project::rewrite(&source, &dest, &project, &new)?)
+    })
+    .await
+    .map_err(|e| ApiError::internal("laying out the model failed", e))??;
+    // Everything is where it belongs, unless Orca is to turn the objects: then it places them too.
+    options.arrange = Some(options.orient);
+    Ok(orca::PLACED.to_string())
+}
+
 /// What a slice request carried.
 struct Upload {
     machine: Profile,
@@ -280,9 +449,12 @@ async fn slice(State(app): State<App>, mut multipart: Multipart) -> Result<Respo
         mut machine,
         process,
         filament,
-        options,
-        model,
+        mut options,
+        mut model,
     } = up;
+    if model.ends_with(".3mf") || options.placement.is_some() {
+        model = lay_out(&app, dir.path(), &model, &machine, &mut options).await?;
+    }
     let system_name = prepare_machine(&mut machine)?;
     if let (Some(mut process), Some(mut filament)) = (process, filament) {
         // A 3MF with its own settings (no process sent) keeps its project's plate.
@@ -394,7 +566,16 @@ async fn slice(State(app): State<App>, mut multipart: Multipart) -> Result<Respo
     Ok((headers, axum::body::Body::from_stream(body)).into_response())
 }
 
-async fn read_upload(multipart: &mut Multipart, dir: &Path, max_model: u64) -> Result<Upload, ApiError> {
+/// A request's parts, unchecked except for the model itself.
+struct Parts {
+    machine: Option<Profile>,
+    process: Option<Profile>,
+    filament: Option<Profile>,
+    options: Option<Options>,
+    model: String,
+}
+
+async fn read_parts(multipart: &mut Multipart, dir: &Path, max_model: u64) -> Result<Parts, ApiError> {
     let (mut machine, mut process, mut filament, mut options, mut model) = (None, None, None, None, None);
     while let Some(mut field) = multipart.next_field().await? {
         let name = field.name().unwrap_or_default().to_string();
@@ -463,6 +644,23 @@ async fn read_upload(multipart: &mut Multipart, dir: &Path, max_model: u64) -> R
         }
     }
     let model = model.ok_or_else(|| ApiError::bad_request("no `model` part"))?;
+    Ok(Parts {
+        machine,
+        process,
+        filament,
+        options,
+        model,
+    })
+}
+
+async fn read_upload(multipart: &mut Multipart, dir: &Path, max_model: u64) -> Result<Upload, ApiError> {
+    let Parts {
+        machine,
+        mut process,
+        mut filament,
+        options,
+        model,
+    } = read_parts(multipart, dir, max_model).await?;
     let machine = machine.ok_or_else(|| ApiError::bad_request("no `machine` profile"))?;
     let options = options.unwrap_or_default();
     let ext = model.rsplit('.').next().unwrap_or_default();

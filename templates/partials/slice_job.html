@@ -41,6 +41,9 @@
 {%- if can_print %}
     <button class="primary" hx-post="/slice/jobs/{{ id }}/print" hx-target="#job" hx-confirm="Start printing {{ model }} on {{ printer }}?">print</button>
 {%- endif %}
+{%- if can_lay_out %}
+    <button type="button"{% if is_draft %} class="primary"{% endif %} hx-get="/slice/jobs/{{ id }}/plate" hx-target="#main" hx-push-url="true">lay out on the plate</button>
+{%- endif %}
 {%- if can_cancel %}
     <button class="danger" hx-post="/slice/jobs/{{ id }}/cancel" hx-target="#job" hx-confirm="Cancel slicing {{ model }}?">cancel</button>
 {%- endif %}
@@ -53,7 +56,7 @@
   </div>
 {%- if can_reslice %}
   <details class="slice-overrides">
-    <summary>slice again</summary>
+    <summary>{% if is_draft %}slice without laying it out{% else %}slice again{% endif %}</summary>
     <form hx-post="/slice/jobs/{{ id }}/reslice" hx-target="#job">
       <p class="dim">Same model and profiles. Blank keeps the process's own value.</p>
       <div class="slice-grid">
@@ -97,7 +100,7 @@
         <label>plate <input name="plate" type="number" min="1" max="64" step="1" value="{{ form.plate }}" placeholder="1"></label>
 {%- endif %}
       </div>
-      <div class="actions"><button class="primary">slice again</button></div>
+      <div class="actions"><button class="primary">{% if is_draft %}slice{% else %}slice again{% endif %}</button></div>
     </form>
   </details>
 {%- endif %}

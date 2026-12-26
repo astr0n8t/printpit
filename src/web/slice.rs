@@ -28,6 +28,7 @@ use crate::slicer::queue::{self, MAX_ACTIVE_PER_USER};
 use crate::slicer::{Kind, Profile, Slicing, model, storage};
 use crate::state::AppState;
 use crate::web::layout::{HxRequest, Tab, page};
+use crate::web::plate;
 use crate::web::select::{self, enabled_printer};
 use crate::web::slicer::slicing;
 use crate::web::widgets;
@@ -104,7 +105,7 @@ pub async fn tab(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn tab_page(
+pub(crate) async fn tab_page(
     state: &AppState,
     hx: HxRequest,
     user: &CurrentUser,
@@ -251,6 +252,7 @@ pub(crate) fn fits(p: &StoredProfile, machine: &str) -> bool {
 
 pub(crate) fn badge(s: JobStatus) -> (&'static str, &'static str) {
     match s {
+        JobStatus::Draft => ("DRAFT", "badge-warn"),
         JobStatus::Queued => ("QUEUED", "badge-dim"),
         JobStatus::Slicing => ("SLICING", "badge-info"),
         JobStatus::Uploading => ("UPLOADING", "badge-info"),
@@ -280,6 +282,8 @@ struct Submitted {
     output: String,
     replace: bool,
     start_print: bool,
+    /// Lay it out on the plate before slicing.
+    layout: bool,
     options: OptionsForm,
     model_name: String,
     model_size: u64,
@@ -300,8 +304,13 @@ pub async fn submit(
         Ok(sub) => sub,
         Err(Bad(e)) => return tab_page(&state, hx, &user, None, None, None, Some(e)).await,
     };
-    let printer_id = sub.printer;
+    let (printer_id, layout) = (sub.printer, sub.layout);
     match queue_job(&state, &s, &user, ip, sub, &mut incoming).await {
+        Ok((job, notice)) if layout => {
+            let job = job_for(&state, job).await?;
+            let res = plate::editor(&state, hx, &user, &job, Some(notice), None).await?;
+            Ok(plate::push_url(res, &format!("/slice/jobs/{}/plate", job.id)))
+        }
         Ok((job, notice)) => {
             s.queue.wake();
             tab_page(&state, hx, &user, printer_id, Some(job), Some(notice), None).await
@@ -345,6 +354,7 @@ async fn read_submit(
         output: String::new(),
         replace: false,
         start_print: false,
+        layout: false,
         options: OptionsForm::default(),
         model_name: String::new(),
         model_size: 0,
@@ -374,6 +384,7 @@ async fn read_submit(
                 "output" => sub.output = value,
                 "replace" => sub.replace = true,
                 "start_print" => sub.start_print = true,
+                "layout" => sub.layout = true,
                 other => sub.options.set(other, value),
             }
             continue;
@@ -500,34 +511,24 @@ async fn queue_job(
 
     // Asking the printer now is part of what the user asked for.
     let mut notes = Vec::new();
-    let client = state.printer_client(&printer).ok();
-    if !sub.replace
-        && let Some(c) = &client
-        && let Ok(listing) = state.dirs.get(printer.id, c, &dir).await
-        && listing.files.iter().any(|f| f.filename == output)
-    {
+    opts.replace = sub.layout && sub.replace;
+    if !sub.replace && on_printer(state, &printer, &dir, &output).await {
         return Err(Bad(format!(
             "{path} is already on {}. Tick \"replace\" or give it another name.",
             printer.name
         )));
     }
     let mut start_print = false;
-    if sub.start_print {
-        match &client {
-            Some(c) => match queue::printer_state(c).await {
-                Ok(st) if queue::is_idle(&st) => start_print = true,
-                Ok(st) => notes.push(format!(
-                    "{} is {st}, so it won't start printing by itself.",
-                    printer.name
-                )),
-                Err(e) => notes.push(format!(
-                    "Couldn't check {} ({}), so it won't start printing.",
-                    printer.name,
-                    e.label()
-                )),
-            },
-            None => notes.push("The printer can't be reached, so it won't start printing.".into()),
-        }
+    if sub.layout {
+        // Checked when it's laid out; until then it's only what was asked for.
+        start_print = sub.start_print;
+    } else if sub.start_print {
+        let note;
+        (start_print, note) = may_start(state, &printer).await;
+        notes.extend(note);
+    }
+    if sub.layout && opts.orient {
+        notes.push("Auto-orient is for slicing without laying it out; turn it on the plate instead.".into());
     }
 
     // The job and its model appear together: the queue can't see the row until the model is
@@ -545,6 +546,7 @@ async fn queue_job(
             filament_id: filament.as_ref().map(|p| p.info.id),
             options_json: &opts.to_json(),
             start_print,
+            draft: sub.layout,
         },
     )
     .await?;
@@ -563,20 +565,65 @@ async fn queue_job(
         Some(printer.id),
         "slice_job_create",
         format!(
-            "job={id} model={} bytes={} process={} filament={} output={path} start_print={start_print}",
+            "job={id} model={} bytes={} process={} filament={} output={path} start_print={start_print}{}",
             sub.model_name,
             sub.model_size,
             name_of(&process),
-            name_of(&filament)
+            name_of(&filament),
+            if sub.layout { " draft" } else { "" }
         ),
     )
     .await;
-    let mut notice = format!("Queued {} for {}.", sub.model_name, printer.name);
+    let mut notice = if sub.layout {
+        format!("Uploaded {}. Lay it out for {}.", sub.model_name, printer.name)
+    } else {
+        format!("Queued {} for {}.", sub.model_name, printer.name)
+    };
     for n in notes {
         notice.push(' ');
         notice.push_str(&n);
     }
     Ok((id, notice))
+}
+
+/// Whether the printer already has `name` in `dir` (no, if it can't be asked).
+pub(crate) async fn on_printer(state: &AppState, printer: &printers::Printer, dir: &str, name: &str) -> bool {
+    let Ok(client) = state.printer_client(printer) else {
+        return false;
+    };
+    match state.dirs.get(printer.id, &client, dir).await {
+        Ok(listing) => listing.files.iter().any(|f| f.filename == name),
+        Err(_) => false,
+    }
+}
+
+/// Whether a job may start printing by itself: only if the printer is idle now. Otherwise why not.
+/// (The queue checks again after the upload.)
+pub(crate) async fn may_start(state: &AppState, printer: &printers::Printer) -> (bool, Option<String>) {
+    let Ok(client) = state.printer_client(printer) else {
+        return (
+            false,
+            Some("The printer can't be reached, so it won't start printing.".into()),
+        );
+    };
+    match queue::printer_state(&client).await {
+        Ok(st) if queue::is_idle(&st) => (true, None),
+        Ok(st) => (
+            false,
+            Some(format!(
+                "{} is {st}, so it won't start printing by itself.",
+                printer.name
+            )),
+        ),
+        Err(e) => (
+            false,
+            Some(format!(
+                "Couldn't check {} ({}), so it won't start printing.",
+                printer.name,
+                e.label()
+            )),
+        ),
+    }
 }
 
 // ── the job panel ────────────────────────────────────────────────────────────────────────
@@ -601,6 +648,8 @@ struct PanelTemplate {
     refresh_ms: Option<u32>,
     can_cancel: bool,
     can_reslice: bool,
+    can_lay_out: bool,
+    is_draft: bool,
     can_upload: bool,
     can_print: bool,
     can_delete: bool,
@@ -716,11 +765,13 @@ pub(crate) async fn panel(
         refresh_ms,
         can_cancel: operator && active,
         can_reslice: operator && !active && model_kept,
+        can_lay_out: operator && !active && model_kept && opts.calibration.is_none(),
+        is_draft: status == JobStatus::Draft,
         can_upload: operator && !active && gcode_kept && job.gcode_size.is_some(),
         can_print: operator && status == JobStatus::Done && job.output_name.is_some(),
         can_delete: operator && !active,
         is_3mf: job.model_name.to_ascii_lowercase().ends_with(".3mf"),
-        previews: if matches!(status, JobStatus::Queued | JobStatus::Slicing) {
+        previews: if matches!(status, JobStatus::Draft | JobStatus::Queued | JobStatus::Slicing) {
             Vec::new()
         } else {
             previews(s, &job.model_name, job.id).await
@@ -778,7 +829,7 @@ pub async fn preview(
     )))
 }
 
-async fn job_for(state: &AppState, id: i64) -> Result<Job, AppError> {
+pub(crate) async fn job_for(state: &AppState, id: i64) -> Result<Job, AppError> {
     slicing(state)?;
     store::get_job(&state.db, id).await?.ok_or(AppError::NotFound)
 }
@@ -866,6 +917,10 @@ pub async fn reslice(
     opts.output = old.output;
     opts.output_dir = old.output_dir;
     opts.calibration = old.calibration;
+    // The layout by hand stays, unless the form asks for another.
+    if !opts.arrange && !opts.orient && opts.copies.is_none() && opts.plate == old.plate {
+        opts.placement = old.placement;
+    }
     if !store::retry(&state.db, id, &opts.to_json(), false).await? {
         return reply(
             &state,
@@ -1011,7 +1066,7 @@ pub async fn delete(
     tab_page(&state, hx, &user, job.printer_id, None, Some(notice), None).await
 }
 
-async fn record(
+pub(crate) async fn record(
     state: &AppState,
     ip: ClientIp,
     user: &CurrentUser,

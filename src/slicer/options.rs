@@ -36,6 +36,41 @@ pub enum Brim {
     Width(f64),
 }
 
+/// One object on the plate, as the plate editor put it (the worker's `layout::Placed`): `x`/`y` in
+/// mm on the bed is where the middle of its box goes, `rot` a unit quaternion `[w, x, y, z]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placed {
+    /// Which of the model's objects; the same one may be there more than once.
+    pub item: u32,
+    pub x: f64,
+    pub y: f64,
+    pub rot: [f64; 4],
+}
+
+/// The worker's own limit (`slicer-worker` `layout::MAX_PLACED`).
+pub const MAX_PLACED: usize = 64;
+
+/// Reads the plate editor's layout. Whether everything is on the bed is the worker's to say.
+pub fn parse_placement(raw: &str) -> Result<Vec<Placed>, String> {
+    let placed: Vec<Placed> =
+        serde_json::from_str(raw).map_err(|_| "The layout can't be read. Reload the page.".to_string())?;
+    if placed.is_empty() {
+        return Err("Put at least one object on the plate.".into());
+    }
+    if placed.len() > MAX_PLACED {
+        return Err(format!("At most {MAX_PLACED} objects fit in one job."));
+    }
+    let usable = |p: &Placed| {
+        let norm: f64 = p.rot.iter().map(|v| v * v).sum();
+        p.x.abs() < 1e5 && p.y.abs() < 1e5 && (0.9..1.1).contains(&norm)
+    };
+    if !placed.iter().all(usable) {
+        return Err("The layout can't be read. Reload the page.".into());
+    }
+    Ok(placed)
+}
+
 /// What a job was asked for. `None` means "as the process profile has it".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -56,11 +91,16 @@ pub struct SliceOptions {
     pub plate: u32,
     /// Copies of the model on the plate (not for a 3MF, whose layout is the project's).
     pub copies: Option<u32>,
+    /// The layout from the plate editor. It says everything `arrange`, `orient` and `copies` would.
+    pub placement: Option<Vec<Placed>>,
     /// The G-code's file name on the printer (from [`output_name`], decided at submit).
     pub output: Option<String>,
     /// The folder under `gcodes/` it goes to (the printer's setting at submit; `""` is the top
     /// level). `None` for jobs from before the setting: [`super::queue::DEFAULT_OUTPUT_DIR`].
     pub output_dir: Option<String>,
+    /// For a draft: a file with this name on the printer may be replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
     /// A calibration print (the model is printpit's own test piece).
     pub calibration: Option<super::calibrate::Calibration>,
 }
@@ -79,8 +119,10 @@ impl Default for SliceOptions {
             project_settings: false,
             plate: 1,
             copies: None,
+            placement: None,
             output: None,
             output_dir: None,
+            replace: false,
             calibration: None,
         }
     }
@@ -216,8 +258,10 @@ impl OptionsForm {
             project_settings,
             plate,
             copies,
+            placement: None,
             output: None,
             output_dir: None,
+            replace: false,
             calibration: None,
         })
     }
@@ -326,6 +370,7 @@ impl SliceOptions {
             plate: self.plate,
             project_settings: self.project_settings,
             copies: self.copies.unwrap_or(1),
+            placement: self.placement.clone(),
         }
     }
 
@@ -371,10 +416,25 @@ impl SliceOptions {
         if let Some(n) = self.copies {
             out.push(format!("{n} copies"));
         }
+        if let Some(p) = &self.placement {
+            out.push(match p.len() {
+                1 => "laid out by hand".into(),
+                n => format!("laid out by hand ({n} objects)"),
+            });
+        }
         if self.plate > 1 {
             out.push(format!("plate {}", self.plate));
         }
         out
+    }
+
+    /// Uses a layout from the plate editor.
+    pub fn lay_out(&mut self, plate: u32, placed: Vec<Placed>) {
+        self.plate = plate;
+        self.placement = Some(placed);
+        self.arrange = false;
+        self.orient = false;
+        self.copies = None;
     }
 
     pub fn to_json(&self) -> String {
@@ -632,6 +692,36 @@ mod tests {
         assert_eq!(mf.plate, 3);
         assert!(form(&[("plate", "0")]).parse(true).is_err());
         assert!(form(&[("plate", "65")]).parse(true).is_err());
+    }
+
+    #[test]
+    fn placements() {
+        let one = r#"{"item":0,"x":10,"y":20.5,"rot":[1,0,0,0]}"#;
+        let p = parse_placement(&format!("[{one},{one}]")).unwrap();
+        assert_eq!((p.len(), p[1].y), (2, 20.5));
+        for bad in [
+            "",
+            "[]",
+            "{}",
+            r#"[{"item":-1,"x":1,"y":1,"rot":[1,0,0,0]}]"#,
+            r#"[{"item":0,"x":1,"y":1,"rot":[0,0,0,0]}]"#,
+            r#"[{"item":0,"x":1e9,"y":1,"rot":[1,0,0,0]}]"#,
+            r#"[{"item":0,"x":1,"y":1,"rot":[1,0,0,0],"z":4}]"#,
+            &format!("[{}]", vec![one; MAX_PLACED + 1].join(",")),
+        ] {
+            assert!(parse_placement(bad).is_err(), "{bad}");
+        }
+        let mut o = form(&[("arrange", "on"), ("orient", "on"), ("copies", "3")])
+            .parse(false)
+            .unwrap();
+        o.lay_out(1, p);
+        let w = o.worker();
+        assert_eq!((w.arrange, w.orient, w.copies), (None, false, 1));
+        assert_eq!(SliceOptions::from_json(&o.to_json()), o);
+        assert_eq!(o.summary(), ["laid out by hand (2 objects)"]);
+        // Without one the field isn't sent at all.
+        let plain = serde_json::to_string(&SliceOptions::default().worker()).unwrap();
+        assert!(!plain.contains("placement"), "{plain}");
     }
 
     #[test]

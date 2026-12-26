@@ -272,7 +272,10 @@ GET  /account/totp/setup, POST /account/totp/{enable|disable|recovery}
 POST /users/{id}/totp/reset             (admin)
 -- slicing (§15; all 404 when slicing is off) --
 GET  /ui/slice                          Slice tab: printer selector + upload form + recent jobs (no printer or worker calls)
-POST /slice/jobs                        streamed model upload + options -> queued job (operator)
+POST /slice/jobs                        streamed model upload + options -> queued job, or with `layout` a draft and its plate editor (operator)
+GET  /slice/jobs/{id}/plate             plate editor (operator; no worker call)
+GET  /slice/jobs/{id}/scene             what it draws, from the worker once per job and bed, then from disk (operator)
+POST /slice/jobs/{id}/plate             plate + placement -> queued (operator)
 GET  /slice/jobs/{id}                   job panel (status, log tail, stats); refresh button with data-every while running
 POST /slice/jobs/{id}/{cancel|reslice|upload|print}   (operator)
 DELETE /slice/jobs/{id}                 (operator; cancels first if running)
@@ -308,7 +311,7 @@ slicer_profiles(id, kind /* machine|process|filament */, name, source /* system|
 printer_slicer(printer_id PK FK CASCADE, machine_profile_id FK RESTRICT, default_process_id NULL FK SET NULL,
                default_filament_id NULL FK SET NULL, updated_at)
 slice_jobs(id, user_id NULL, printer_id NULL /* SET NULL: a job outlives its user or printer */, model_name,
-           model_size, status /* queued|slicing|uploading|done|failed|cancelled */, machine_profile_id NULL,
+           model_size, status /* draft|queued|slicing|uploading|done|failed|cancelled */, machine_profile_id NULL,
            process_id NULL, filament_id NULL, options_json, start_print, output_name NULL, est_seconds NULL,
            filament_mm NULL, filament_g NULL, layers NULL, gcode_size NULL, error NULL, log_tail NULL,
            created_at, started_at NULL, finished_at NULL)
@@ -418,17 +421,19 @@ GET  /v1/vendors/{vendor}                  that vendor's selectable machines {na
 GET  /v1/profiles/{kind}/{vendor}/{name}   one system profile, flattened (kind: machine | process | filament)
 POST /v1/profiles/resolve                  {presets: [...]} → {results: [{name, kind, profile} | {error}]}
                                            user presets flattened against the system library and each other
+POST /v1/scene                             multipart: machine (JSON), model (file, last)
+                                           200: what the plate editor draws (binary, §15.14)
 POST /v1/slice                             multipart: machine, process, filament (JSON), options (JSON), model (file, last)
                                            200: G-code (streamed); X-Slice-Print-Time-S, -Filament-Mm, -Filament-G, -Layers
                                            4xx/5xx: {error, kind, code?, log_tail?}
 ```
-`options` are only the CLI's own switches: `{arrange?: bool, orient: bool, plate: 1.., project_settings: bool}`. Settings overrides (layer height, infill, …) are applied by printpit to the process JSON before it is sent (§15.4). With `project_settings` (3MF only), only the machine is sent and loaded.
+`options` are only the CLI's own switches: `{arrange?: bool, orient: bool, plate: 1.., project_settings: bool, copies?, placement?: [{item, x, y, rot: [w, x, y, z]}]}` (`placement`: §15.14; not with arrange, orient or copies). Settings overrides (layer height, infill, …) are applied by printpit to the process JSON before it is sent (§15.4). With `project_settings` (3MF only), only the machine is sent and loaded.
 
 Error `kind`s: `unauthorized`, `not_found`, `bad_request`, `too_large` (413), `busy` (503 + `Retry-After`), and for 422 slicer outcomes `model`, `profile`, `timeout`, `resources`, `slicer`, `crashed`. `code` is Orca's `CLI_*` return code and `log_tail` the last 40 lines of its log with the job's paths removed.
 
 One slice at a time per worker: busy is decided before the body is read, so printpit doesn't upload a big model for nothing, and keeps the job queued. Each slice gets a 0700 temp dir (tmpfs) with fixed file names (`machine.json`, `model.stl`, …), a cleared environment (the token never reaches Orca) and its own process group, which is killed on the hard timeout or when the client disconnects. The command line (2.4.2 and 2.5.1):
 `orca-slicer --datadir data --load-settings "machine.json;process.json" --load-filaments filament.json [--arrange 0|1] [--orient 1] --mstpp <timeout> --slice <plate> --outputdir out --debug 3 --logfile orca.log model.stl`
-A 3MF is always `--arrange 1` unless told otherwise, since our machine replaces its own. The worker also makes the chosen process accept the machine (it adds the machine's system name to `compatible_printers`; since 2.5.1 that is the machine's own name, because every preset goes to Orca as a standalone system profile, §15.12), since printpit's choice is deliberate and Orca would otherwise refuse it (−17). Flags are re-checked on every Orca bump (§15.10).
+A 3MF, and any model with a `placement`, is rewritten for our bed first and sliced with `--arrange 0` (§15.14). The worker also makes the chosen process accept the machine (it adds the machine's system name to `compatible_printers`; since 2.5.1 that is the machine's own name, because every preset goes to Orca as a standalone system profile, §15.12), since printpit's choice is deliberate and Orca would otherwise refuse it (−17). Flags are re-checked on every Orca bump (§15.10).
 
 ### 15.3 Profiles
 OrcaSlicer's CLI wants complete machine/process/filament JSON. Presets made in the GUI only store the differences and point at a parent with `inherits`. printpit keeps a **profile library** (admin-managed, `slicer_profiles`) with three ways in:
@@ -560,6 +565,20 @@ Checked against real Orca 2.5.1 with the Voron 2.4 profiles: every test slices, 
 Results now carry a profile kind (`filament`, `machine`, `process`; stored rows without one are filament). "Save" writes each kind to its profile: the printer's machine profile, the selected process, the filament. The keys allowed per kind are `calibrate::RESULT_KEYS`.
 
 ---
+
+### 15.14 Plate editor (2026-12-26)
+Lay a model out by hand before slicing: move and turn objects, lay them on a face, copy them, take them off, and for a 3MF pick the plate and objects. A project made for another printer is fitted to this printer's bed.
+
+- **Flow:** "lay it out on the plate first" on the Slice form (ticked by default) makes the job a `draft` (migration 0014) and opens `/slice/jobs/{id}/plate`. Slicing from there stores `SliceOptions.placement` and queues the job. A finished, failed or cancelled job can be laid out again, and "slice again" keeps the layout unless it asks for arrange, orient, copies or another plate. Whether the file name is free and the printer idle is checked when the draft is queued. Drafts expire like finished jobs. Not for calibration prints.
+- **Who does what:** the worker reads the meshes (`slicer_worker::{project, layout, scene}`), printpit only stores and passes on, and the browser draws (`static/js/plate.js`, WebGL2, no library, loaded by `app.js` for `[data-script]` only when an editor is on the page). The scene is fetched when the editor opens and kept in the job's folder per bed, so rule 2 holds.
+- **Scene format:** `u32` length, JSON (bed, source printer, items, plates with their fit), then each mesh's points and triangles, thinned to about 240,000 triangles in all. A 500,000-triangle STL takes the release worker about 2 s and comes to 3.7 MB.
+- **Placement:** `{item, x, y, rot}`: where the middle of the object's box goes on the bed, and a quaternion applied after the file's own transform. Height isn't a choice: everything stands on the bed. The editor blocks objects over the edge, too tall or in the exclusion area, and only warns about overlaps. The worker checks again on the full mesh (422 naming the object).
+- **One path:** anything that isn't an Orca/Bambu project goes through Orca's `--export-3mf` first. The worker then rewrites the 3MF (`project::rewrite`), touching only build items, the plates' object lists and the bed keys, so painted supports, modifiers, per-object settings, variable layers and pauses survive, and slices with `--arrange 0`.
+- **Fitting another printer's plate:** the project's own layout about the middle of the bed if it all fits, else moved as a group, else packed again (biggest first, 5 mm apart, a quarter turn only if needed). The editor says what was done and names objects there's no room for. Without the editor, objects that don't fit fail the job with their names.
+- **What Orca does otherwise** (2.5.1, all seen for real): it moves a project onto a smaller bed itself and *silently leaves out* what hangs over; it shifts objects when `bed_exclude_area` differs from the project's; it takes an object's height from its first instance, so a copy tipped differently is cut off (such copies become objects of their own); a multi-colour project sliced with one filament still gets `T1`…, so without the project's settings everything is assigned to filament 1 and filament changes are dropped (pauses stay); newer Bambu Studio files are refused (−24) without `--allow-newer-file`, which takes no value.
+- **Not shown:** the prime tower of a project sliced with its own settings (it's kept on the bed), brims and skirts.
+- **STEP:** Orca's CLI can't read it ("must have .stl, .obj, or .amf(.xml)"), with or without the editor.
+- **Tests:** `slicer-worker` unit and API tests with `plates.3mf` (a 256 mm project with 3 plates and 4 filaments), `tests/slice.rs`, `tests/slicer_db.rs` (0014 keeps calibration links), and the golden test (positions, tipped copy, every plate as the scene shows it).
 
 ## 16. Filament tracking with Spoolman (M10, 2026-11-20)
 

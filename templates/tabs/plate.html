@@ -1,0 +1,73 @@
+<section class="panel" data-script="{{ script }}" data-scene="/slice/jobs/{{ id }}/scene" data-model="{{ model }}" data-plate="{{ plate }}" data-placement="{{ placement }}" data-copies="{{ copies }}"{% if arrange %} data-arrange{% endif %}>
+  <h2 class="panel-title">lay out {{ model }}</h2>
+{%- if let Some(n) = notice %}
+  <p class="ok" role="status">✓ {{ n }}</p>
+{%- endif %}
+{%- if let Some(e) = error %}
+  <p class="err" role="alert">! {{ e }}</p>
+{%- endif %}
+  <p class="dim">For {{ printer }}, on <strong>{{ machine }}</strong>'s bed. <a href="/slice/jobs/{{ id }}">job #{{ id }}</a></p>
+  <p data-say role="status">Reading the model…</p>
+  <p data-retry hidden><button type="button">try again</button></p>
+  <div class="plate" data-editor hidden>
+    <div class="plate-main">
+      <div class="field" data-plates hidden>
+        <label for="plate-pick">plate to print</label>
+        <select id="plate-pick"></select>
+      </div>
+      <ul class="plate-notes" data-notes aria-live="polite"></ul>
+      <canvas class="plate-view" tabindex="0" aria-label="The build plate. Arrow keys move the selected object, [ and ] turn it, Delete takes it off."></canvas>
+      <div class="actions">
+        <label><input type="checkbox" data-turn>drag turns</label>
+        <label><input type="checkbox" data-lay>lay on a face</label>
+        <button type="button" data-do="top">top view</button>
+        <button type="button" data-do="front">3D view</button>
+      </div>
+      <p class="dim">Drag an object to move it. Drag the background to look around, with two fingers or the right button to pan; pinch or scroll to zoom.</p>
+    </div>
+    <div class="plate-side">
+      <h3 class="sub">objects</h3>
+      <ul class="plate-list" data-objects></ul>
+      <details data-others hidden>
+        <summary>from other plates</summary>
+        <ul class="plate-list"></ul>
+      </details>
+      <div class="actions">
+        <button type="button" data-do="arrange">arrange</button>
+        <button type="button" data-do="reset">start over</button>
+      </div>
+      <fieldset class="plate-sel" data-selected disabled>
+        <legend>nothing selected</legend>
+        <p class="dim" data-size></p>
+        <div class="slice-grid">
+          <label>x (mm) <input type="number" step="any" inputmode="decimal" data-pos="x"></label>
+          <label>y (mm) <input type="number" step="any" inputmode="decimal" data-pos="y"></label>
+          <label>turn by (°) <input type="number" min="1" max="180" step="any" inputmode="decimal" value="90" data-step></label>
+        </div>
+        <div class="actions">
+          <button type="button" data-do="z+" aria-label="turn left, flat on the plate">↺ flat</button>
+          <button type="button" data-do="z-" aria-label="turn right, flat on the plate">↻ flat</button>
+          <button type="button" data-do="x+" aria-label="tip towards the front">tip front</button>
+          <button type="button" data-do="x-" aria-label="tip towards the back">tip back</button>
+          <button type="button" data-do="y-" aria-label="tip to the left">tip left</button>
+          <button type="button" data-do="y+" aria-label="tip to the right">tip right</button>
+        </div>
+        <div class="actions">
+          <button type="button" data-do="centre">centre</button>
+          <button type="button" data-do="unturn">undo turns</button>
+          <button type="button" data-do="copy">copy</button>
+          <button type="button" class="danger" data-do="remove">take off</button>
+        </div>
+      </fieldset>
+    </div>
+  </div>
+  <form hx-post="/slice/jobs/{{ id }}/plate" hx-target="#main" hx-disabled-elt="find button">
+    <input type="hidden" name="plate">
+    <input type="hidden" name="placement">
+{%- if let Some(r) = replace %}
+    <div class="field"><label><input type="checkbox" name="replace"{% if *r %} checked{% endif %}>replace a file with the same name on the printer</label></div>
+{%- endif %}
+    <div class="field"><label><input type="checkbox" name="start_print"{% if start_print %} checked{% endif %}>start printing when it's done (only if the printer is idle)</label></div>
+    <div class="actions"><button class="primary" disabled>slice</button></div>
+  </form>
+</section>

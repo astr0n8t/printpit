@@ -22,6 +22,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const API_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bodies read into memory (JSON). A big vendor's index is a few hundred KB.
 const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Opening a model for the plate editor: the worker reads (and maybe converts) all of it.
+const SCENE_TIMEOUT: Duration = Duration::from_secs(240);
+/// The worker thins meshes to a few MB.
+const MAX_SCENE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -100,6 +104,9 @@ pub struct WorkerOptions {
     /// Copies of the model (`--clone-objects`); left out for one, so the worker's default applies.
     #[serde(skip_serializing_if = "one_or_none")]
     pub copies: u32,
+    /// Exactly what goes where. Left out when there's none, so an older worker still slices.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Vec<super::options::Placed>>,
 }
 
 fn one_or_none(n: &u32) -> bool {
@@ -212,6 +219,28 @@ impl SlicerClient {
             .collect())
     }
 
+    /// What the plate editor shows for `model` on `machine`'s bed: the worker's own format, passed on
+    /// to the browser as it is (`slicer-worker/src/scene.rs`).
+    pub async fn scene(&self, machine: &Profile, model: &Path) -> Result<Vec<u8>, SlicerError> {
+        let machine = serde_json::to_string(machine).unwrap_or_default();
+        let form = reqwest::multipart::Form::new().text("machine", machine);
+        let (part, len) = model_part(model).await?;
+        let res = match self
+            .http
+            .post(self.url(&["v1", "scene"]))
+            .header(AUTHORIZATION, &self.bearer)
+            .timeout(SCENE_TIMEOUT)
+            .multipart(form.part("model", part))
+            .send()
+            .await
+        {
+            Ok(res) => res,
+            Err(e) if e.is_timeout() => return Err(SlicerError::Timeout),
+            Err(e) => return Err(self.explain_send_failure(SlicerError::from_reqwest(e), len).await),
+        };
+        read_capped(Self::check(res).await?, MAX_SCENE_BYTES).await
+    }
+
     /// Slices `req.model` and writes the G-code to `storage.output_path(job)` (via a partial file
     /// that is only renamed into place once complete).
     pub async fn slice(
@@ -220,22 +249,7 @@ impl SlicerClient {
         storage: &Storage,
         job: i64,
     ) -> Result<SliceStats, SlicerError> {
-        let io = |what: &str, e: std::io::Error| SlicerError::Io(format!("{what}: {}", e.kind()));
-        let file = tokio::fs::File::open(req.model)
-            .await
-            .map_err(|e| io("can't read the model", e))?;
-        let len = file
-            .metadata()
-            .await
-            .map_err(|e| io("can't read the model", e))?
-            .len();
-        let file_name = req
-            .model
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("model.stl")
-            .to_string();
-        let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+        let (part, len) = model_part(req.model).await?;
         let to_json = |p: &Profile| serde_json::to_string(p).unwrap_or_default();
         // Fields before the file: the worker reads them in order and wants the model last.
         let mut form = reqwest::multipart::Form::new().text("machine", to_json(req.machine));
@@ -246,13 +260,7 @@ impl SlicerClient {
             form = form.text("filament", to_json(f));
         }
         let options = serde_json::to_string(req.options).unwrap_or_else(|_| "{}".into());
-        form = form.text("options", options).part(
-            "model",
-            reqwest::multipart::Part::stream_with_length(body, len)
-                .file_name(file_name)
-                .mime_str("application/octet-stream")
-                .map_err(SlicerError::from_reqwest)?,
-        );
+        form = form.text("options", options).part("model", part);
 
         let res = match self
             .http
@@ -354,6 +362,33 @@ impl SlicerClient {
         let body = read_capped(res, MAX_ERROR_BYTES).await.unwrap_or_default();
         Err(SlicerError::from_response(status.as_u16(), retry_after, &body))
     }
+}
+
+fn io(what: &str, e: std::io::Error) -> SlicerError {
+    SlicerError::Io(format!("{what}: {}", e.kind()))
+}
+
+/// The model as a form part streamed from disk, and its size.
+async fn model_part(model: &Path) -> Result<(reqwest::multipart::Part, u64), SlicerError> {
+    let file = tokio::fs::File::open(model)
+        .await
+        .map_err(|e| io("can't read the model", e))?;
+    let len = file
+        .metadata()
+        .await
+        .map_err(|e| io("can't read the model", e))?
+        .len();
+    let name = model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("model.stl")
+        .to_string();
+    let body = reqwest::Body::wrap_stream(tokio_util::io::ReaderStream::new(file));
+    let part = reqwest::multipart::Part::stream_with_length(body, len)
+        .file_name(name)
+        .mime_str("application/octet-stream")
+        .map_err(SlicerError::from_reqwest)?;
+    Ok((part, len))
 }
 
 async fn read_capped(res: reqwest::Response, max: usize) -> Result<Vec<u8>, SlicerError> {

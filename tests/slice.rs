@@ -846,6 +846,7 @@ async fn interrupted_jobs_fail_on_restart() {
     .await
     .unwrap();
     let new = || store::NewJob {
+        draft: false,
         user_id: admin,
         printer_id: pid,
         model_name: "x.obj",
@@ -1122,4 +1123,211 @@ async fn copies_become_clone_objects() {
         .submit(&[("copies", "60"), ("replace", "on")], "part.obj", &s.model("ok"))
         .await;
     assert!(res.body.contains("Copies must be 1–50."), "{}", res.body);
+}
+
+// ── the plate editor ─────────────────────────────────────────────────────────────────────
+
+const PLATES: &[u8] = include_bytes!("../slicer-worker/tests/fixtures/plates.3mf");
+
+/// The JSON at the front of a scene (`slicer-worker/src/scene.rs`).
+fn scene_head(body: &str) -> Value {
+    let from = body.find('{').unwrap();
+    serde_json::Deserializer::from_str(&body[from..])
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap()
+}
+
+impl S {
+    async fn draft(&mut self, extra: &[(&str, &str)], name: &str, body: &[u8]) -> (i64, common::Resp) {
+        let mut fields = vec![("layout", "on")];
+        fields.extend_from_slice(extra);
+        let res = self.submit(&fields, name, body).await;
+        (self.latest().await.unwrap().id, res)
+    }
+
+    fn scenes(&self) -> usize {
+        self.worker
+            .requests()
+            .iter()
+            .filter(|r| r.contains("/v1/scene"))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn a_model_is_laid_out_before_slicing() {
+    let mut s = setup().await;
+    s.worker.clear();
+    let (id, res) = s.draft(&[], "case.3mf", PLATES).await;
+    assert_eq!(res.header("hx-push-url"), format!("/slice/jobs/{id}/plate"));
+    assert!(
+        res.body
+            .contains(&format!("data-scene=\"/slice/jobs/{id}/scene\"")),
+        "{}",
+        res.body
+    );
+    assert!(res.body.contains("data-script=\"/static/"), "{}", res.body);
+    // A draft waits for its layout, and nothing is asked of the worker until the editor asks.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(s.latest().await.unwrap().status(), JobStatus::Draft);
+    assert!(s.worker.requests().is_empty(), "{:?}", s.worker.requests());
+    let panel = s.c.get_hx(&format!("/slice/jobs/{id}")).await.body;
+    assert!(
+        panel.contains("DRAFT") && panel.contains("lay out on the plate"),
+        "{panel}"
+    );
+    assert!(
+        panel.contains("hx-delete") && !panel.contains("data-every"),
+        "{panel}"
+    );
+
+    let res = s.c.get(&format!("/slice/jobs/{id}/scene")).await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.header("content-type"), "application/octet-stream");
+    let scene = scene_head(&res.body);
+    assert_eq!(scene["plates"].as_array().unwrap().len(), 3);
+    assert_eq!(scene["source"]["size"], serde_json::json!([256.0, 256.0]));
+    // Everything the worker put on a plate is on this printer's bed.
+    for spot in scene["plates"][0]["fit"]["items"].as_array().unwrap() {
+        let on = |v: &Value| (0.0..=200.0).contains(&v.as_f64().unwrap());
+        assert!(on(&spot["x"]) && on(&spot["y"]), "{spot}");
+    }
+    // Opening it again reads the kept scene.
+    s.c.get(&format!("/slice/jobs/{id}/scene")).await;
+    assert_eq!(s.scenes(), 1);
+
+    let csrf = s.csrf.clone();
+    let placement = r#"[{"item":3,"x":90,"y":110,"rot":[0.7071068,0,0,0.7071068]}]"#;
+    let url = format!("/slice/jobs/{id}/plate");
+    let res =
+        s.c.post_hx(&url, &csrf, &[("plate", "3"), ("placement", placement)])
+            .await;
+    assert_eq!(res.header("hx-push-url"), format!("/slice/jobs/{id}"));
+    assert!(res.body.contains("Queued case.3mf."), "{}", res.body);
+    let job = s.wait(id, JobStatus::Done).await;
+    assert!(job.options_json.contains("\"item\":3"), "{}", job.options_json);
+    let out = "printpit/case_0.20mm_Standard_Acme_Generic_PLA_System.gcode";
+    let gcode = String::from_utf8(s.mock.file_data(out).unwrap()).unwrap();
+    assert!(
+        gcode.contains("placed.3mf") && gcode.contains("--slice 3") && gcode.contains("--arrange 0"),
+        "{gcode}"
+    );
+
+    // Slicing again with other settings keeps the layout; asking to arrange drops it.
+    let again = format!("/slice/jobs/{id}/reslice");
+    s.c.post_hx(&again, &csrf, &[("plate", "3"), ("infill", "30")])
+        .await;
+    let job = s.wait(id, JobStatus::Done).await;
+    assert!(
+        job.options_json.contains("\"placement\":["),
+        "{}",
+        job.options_json
+    );
+    s.c.post_hx(&again, &csrf, &[("plate", "3"), ("arrange", "on")])
+        .await;
+    let job = s.wait(id, JobStatus::Done).await;
+    assert!(!job.options_json.contains("\"item\""), "{}", job.options_json);
+    // A finished job can be laid out again.
+    let page = s.c.get(&url).await.body;
+    assert!(page.contains("data-plate=\"3\""), "{page}");
+}
+
+#[tokio::test]
+async fn layouts_are_checked() {
+    let mut s = setup().await;
+    let (id, _) = s.draft(&[], "case.3mf", PLATES).await;
+    let url = format!("/slice/jobs/{id}/plate");
+    let csrf = s.csrf.clone();
+    for bad in [
+        "",
+        "[]",
+        "{",
+        r#"[{"item":0,"x":1}]"#,
+        r#"[{"item":0,"x":1,"y":1e9,"rot":[1,0,0,0]}]"#,
+    ] {
+        let res =
+            s.c.post_hx(&url, &csrf, &[("plate", "1"), ("placement", bad)])
+                .await;
+        assert!(res.body.contains("role=\"alert\""), "{bad}: {}", res.body);
+        assert_eq!(s.latest().await.unwrap().status(), JobStatus::Draft, "{bad}");
+    }
+    let ok = r#"[{"item":0,"x":60,"y":60,"rot":[1,0,0,0]}]"#;
+    let res = s.c.post_hx(&url, "wrong-token", &[("placement", ok)]).await;
+    assert_eq!(res.status, StatusCode::FORBIDDEN);
+
+    s.app.create_user("vic", "viewer password", Role::Viewer).await;
+    let mut v = s.app.client();
+    v.login("vic", "viewer password").await;
+    let vcsrf = v.session_csrf().await;
+    assert_eq!(v.get_hx(&url).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        v.get(&format!("/slice/jobs/{id}/scene")).await.status,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        v.post_hx(&url, &vcsrf, &[("placement", ok)]).await.status,
+        StatusCode::FORBIDDEN
+    );
+    // Off the bed gets past the form (only the worker knows the mesh) and fails with the reason.
+    let off = r#"[{"item":0,"x":1,"y":60,"rot":[1,0,0,0]}]"#;
+    s.c.post_hx(&url, &csrf, &[("plate", "1"), ("placement", off)])
+        .await;
+    let job = s.wait(id, JobStatus::Failed).await;
+    assert!(
+        job.error
+            .as_deref()
+            .unwrap()
+            .contains("isn't fully on the build plate"),
+        "{:?}",
+        job.error
+    );
+}
+
+#[tokio::test]
+async fn a_draft_doesnt_overwrite_a_newer_file() {
+    let mut s = setup().await;
+    let ok = r#"[{"item":0,"x":60,"y":60,"rot":[1,0,0,0]}]"#;
+    let (first, _) = s.draft(&[], "case.3mf", PLATES).await;
+    let (second, _) = s.draft(&[], "case.3mf", PLATES).await;
+    let csrf = s.csrf.clone();
+    s.c.post_hx(&format!("/slice/jobs/{first}/plate"), &csrf, &[("placement", ok)])
+        .await;
+    s.wait(first, JobStatus::Done).await;
+    let url = format!("/slice/jobs/{second}/plate");
+    let res = s.c.post_hx(&url, &csrf, &[("placement", ok)]).await;
+    assert!(res.body.contains("is already on Voron"), "{}", res.body);
+    assert!(
+        res.body.contains("&#34;x&#34;:60"),
+        "the layout stays: {}",
+        res.body
+    );
+    assert_eq!(s.latest().await.unwrap().status(), JobStatus::Draft);
+    s.c.post_hx(&url, &csrf, &[("placement", ok), ("replace", "on")])
+        .await;
+    s.wait(second, JobStatus::Done).await;
+}
+
+#[tokio::test]
+async fn starting_a_laid_out_job_checks_the_printer_then() {
+    let mut s = setup().await;
+    s.mock.set_print_state("printing");
+    let (id, _) = s
+        .draft(&[("start_print", "on")], "part.obj", &s.model("ok"))
+        .await;
+    let page = s.c.get(&format!("/slice/jobs/{id}/plate")).await.body;
+    assert!(page.contains("name=\"start_print\" checked"), "{page}");
+    let ok = r#"[{"item":0,"x":60,"y":60,"rot":[1,0,0,0]}]"#;
+    let csrf = s.csrf.clone();
+    let res =
+        s.c.post_hx(
+            &format!("/slice/jobs/{id}/plate"),
+            &csrf,
+            &[("placement", ok), ("start_print", "on")],
+        )
+        .await;
+    assert!(res.body.contains("start printing by itself"), "{}", res.body);
+    let job = s.wait(id, JobStatus::Done).await;
+    assert!(!job.start_print);
 }

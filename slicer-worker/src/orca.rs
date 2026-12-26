@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::layout::{self, Placed};
+
 pub const MACHINE: &str = "machine.json";
 pub const PROCESS: &str = "process.json";
 pub const FILAMENT: &str = "filament.json";
@@ -31,7 +33,7 @@ pub const MODEL_EXTENSIONS: [&str; 5] = ["stl", "3mf", "obj", "step", "stp"];
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     /// Rearrange objects on the plate. `None` keeps Orca's default (centred), except that a 3MF is
-    /// always rearranged when our machine replaces its own, since its layout was for another bed.
+    /// fitted to our bed by [`crate::layout::fit`]; there `Some(true)` means lay it out afresh.
     pub arrange: Option<bool>,
     pub orient: bool,
     /// Plate to slice; a 3MF project can have several. One G-code file comes back.
@@ -41,6 +43,9 @@ pub struct Options {
     /// Copies of the model on the plate (`--clone-objects N`, which also spreads them out;
     /// `--repetitions` is rejected by the 2.4.2 CLI). Not for 3MF projects, whose layout is theirs.
     pub copies: u32,
+    /// Exactly what goes on the plate and where. Then nothing else is printed, and Orca neither
+    /// arranges nor orients.
+    pub placement: Option<Vec<Placed>>,
 }
 
 pub const MAX_COPIES: u32 = 50;
@@ -53,6 +58,7 @@ impl Default for Options {
             plate: 1,
             project_settings: false,
             copies: 1,
+            placement: None,
         }
     }
 }
@@ -71,8 +77,38 @@ impl Options {
         if self.copies > 1 && model_ext == "3mf" {
             return Err("copies don't apply to a 3MF project; lay them out in the project".into());
         }
+        if let Some(p) = &self.placement {
+            if self.copies > 1 || self.orient || self.arrange == Some(true) {
+                return Err("a placement already says where everything goes".into());
+            }
+            layout::validate(p)?;
+        }
         Ok(())
     }
+}
+
+/// What a laid-out project is saved as before slicing.
+pub const PLACED: &str = "placed.3mf";
+/// What a model that isn't an Orca project is converted to, in [`OUT`].
+pub const CONVERTED: &str = "converted.3mf";
+
+/// The command line that turns any model into an Orca project.
+pub fn convert_args(model: &str) -> Vec<OsString> {
+    [
+        "--datadir",
+        DATA,
+        "--outputdir",
+        OUT,
+        "--debug",
+        "3",
+        "--logfile",
+        LOG,
+        "--export-3mf",
+        CONVERTED,
+        model,
+    ]
+    .map(OsString::from)
+    .to_vec()
 }
 
 /// The command line for one slice, relative to the job dir.
@@ -96,6 +132,10 @@ pub fn args(model: &str, options: &Options, max_secs: u64) -> Vec<OsString> {
     }
     if options.orient {
         a.extend(["--orient".into(), "1".into()]);
+    }
+    if is_3mf {
+        // Projects saved by a newer Bambu Studio than Orca knows of (it would refuse them).
+        a.push("--allow-newer-file".into());
     }
     if options.copies > 1 {
         a.extend(["--clone-objects".into(), options.copies.to_string()]);

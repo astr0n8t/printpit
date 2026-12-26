@@ -3,6 +3,7 @@
 #   FAKE <mode> [record_dir]
 # modes: ok, fail, exportfail, sleep, crash, noresult, nogcode (any other model: ok). With a record_dir it copies its arguments,
 # environment and the profiles it was given there, so tests can check them after the temp dir is gone.
+# `--export-3mf` "converts" any model (except in mode fail) to fixtures/cube.3mf, a 20 mm cube.
 
 for a in "$@"; do last=$a; done
 if [ "$1" = "--help" ]; then
@@ -21,18 +22,25 @@ if [ -n "$record" ]; then
     for f in machine.json process.json filament.json; do [ -f "$f" ] && cp "$f" "$record/$f"; done
 fi
 
-plate=1; outdir=out; logfile=""
+plate=1; outdir=out; logfile=""; export=""; all="$*"
 while [ $# -gt 0 ]; do
     case "$1" in
         --slice) plate=$2; shift ;;
         --outputdir) outdir=$2; shift ;;
         --logfile) logfile=$2; shift ;;
+        --export-3mf) export=$2; shift ;;
     esac
     shift
 done
 
 [ -n "$logfile" ] && echo "fake orca working in $PWD on $PWD/$last" >> "$logfile"
 mkdir -p "$outdir"
+
+if [ -n "$export" ] && [ "$mode" != "fail" ]; then
+    cp "$(dirname "$0")/fixtures/cube.3mf" "$outdir/$export"
+    echo '{"return_code": 0, "error_string": "Success."}' > "$outdir/result.json"
+    exit 0
+fi
 
 case "$mode" in
     ok)
@@ -63,6 +71,7 @@ case "$mode" in
             echo "; filament used [g] = 3.89"
             echo "; total layers count = 100"
             echo "; estimated printing time (normal mode) = 9m 55s"
+            echo "; fake arguments: $all"
             echo "; CONFIG_BLOCK_START"
             echo "; printable_area = 0x0,100x0,100x100,0x100"
             echo "; thumbnails = 32x32/PNG,160x120/PNG"

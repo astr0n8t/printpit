@@ -88,11 +88,15 @@
       <label><input type="checkbox" name="start_print">start printing when it's done (only if the printer is idle)</label>
     </div>
     <div class="field">
+      <label><input type="checkbox" name="layout" checked>lay it out on the plate first</label>
+      <p class="dim">Move and turn objects, and choose which plate or objects of a 3MF to print.</p>
+    </div>
+    <div class="field">
       <label for="slice-model">model</label>
       <input id="slice-model" name="model" type="file" required>
       <p class="dim">STL, 3MF, OBJ or STEP, up to {{ f.max_mb }} MB.</p>
     </div>
-    <div class="actions"><button class="primary">slice</button><span class="upload-progress bar"></span></div>
+    <div class="actions"><button class="primary"><span class="plain-slice">slice</span><span class="then-layout">upload and lay out</span></button><span class="upload-progress bar"></span></div>
   </form>
 {%- else if let Some(why) = no_form %}
   <p>{{ why }}</p>

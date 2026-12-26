@@ -305,3 +305,7 @@ Same rules as M8: new protected routes go into `PROTECTED_GET`/`PROTECTED_POST`,
 - [ ] Calibration on belt printers: the job panel's preview draws the belt's sheared machine frame as if it were a flat bed
 - [ ] Per-printer build plate (two printers sharing one machine profile but with different plates) — today it's per machine profile or per job
 - [x] Per-printer upload folder for sliced G-code (2026-12-19): `printers.upload_dir` (migration 0013, default `printpit`, blank = the top level of `gcodes`, which some touchscreens need), on the printer form while slicing is configured; jobs store the folder chosen at submit (`SliceOptions.output_dir`), so changing it doesn't move queued jobs (`tests/slice.rs::the_upload_folder_is_per_printer`)
+- [x] Plate editor (2026-12-26, PLAN §15.14): lay a model out on the printer's bed before slicing (drag, turn, tip, lay on a face, copy, take off, arrange), choose a 3MF's plate and objects, and fit projects made for another printer; drafts (migration 0014), worker `POST /v1/scene` + `placement`, `static/js/plate.js` (WebGL2); checked with real Orca 2.5.1 and in Chromium at 1280 and 390 px
+- [ ] Run the extended golden test in the built worker image (its new checks passed against the same Orca outside Docker)
+- [ ] STEP: Orca's CLI can't read it, so either convert it in the worker or stop offering it
+- [ ] Plate editor: show the prime tower for projects sliced with their own settings

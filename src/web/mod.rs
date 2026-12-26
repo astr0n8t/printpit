@@ -11,6 +11,7 @@ pub(crate) mod files;
 mod history;
 pub mod layout;
 mod logs;
+mod plate;
 mod presets;
 mod printers;
 pub mod security;
@@ -114,6 +115,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/slice/jobs/{id}", get(slice::show).delete(slice::delete))
         .route("/slice/jobs/{id}/preview/{name}", get(slice::preview))
+        .route("/slice/jobs/{id}/plate", get(plate::show).post(plate::slice))
+        .route("/slice/jobs/{id}/scene", get(plate::scene))
         .route("/slice/jobs/{id}/cancel", post(slice::cancel))
         .route("/slice/jobs/{id}/reslice", post(slice::reslice))
         .route("/slice/jobs/{id}/upload", post(slice::upload))

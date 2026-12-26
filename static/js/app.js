@@ -142,6 +142,20 @@
     });
   }, 250);
 
+  // ── Page scripts ──────────────────────────────────────────────────
+  // An element with data-script="<module url>" gets that module, loaded only then.
+  const mounted = new WeakSet();
+  document.addEventListener("htmx:load", (e) => {
+    const elt = e.detail.elt;
+    const found = [...(elt.querySelectorAll?.("[data-script]") ?? [])];
+    if (elt.matches?.("[data-script]")) found.push(elt);
+    for (const el of found) {
+      if (mounted.has(el)) continue;
+      mounted.add(el);
+      import(el.dataset.script).then((m) => m.mount(el));
+    }
+  });
+
   // ── Dialogs ───────────────────────────────────────────────────────
   // TUI confirm for hx-confirm: "Delete printer X? [y/N]".
   const ask = (question) =>

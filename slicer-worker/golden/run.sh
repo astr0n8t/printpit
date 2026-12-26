@@ -123,6 +123,39 @@ ok "arrange + orient"
 [ "$(grep -c '^EXCLUDE_OBJECT_DEFINE' "$work/copies.gcode")" = 3 ] || fail "copies: not 3 objects"
 ok "3 copies (--clone-objects), $(grep '^EXCLUDE_OBJECT_DEFINE' "$work/copies.gcode" | grep -o 'CENTER=[0-9.,]*' | tr '\n' ' ')"
 
+# Laid out by hand: Orca must keep the positions and turns it's given (PLAN 15.14).
+centres() { grep '^EXCLUDE_OBJECT_DEFINE' "$work/$1" | grep -o 'CENTER=[0-9.,]*' | sort | tr '\n' ' '; }
+[ "$(slice placed.gcode machine.json process.json filament.json cube.stl '{"placement": [
+    {"item": 0, "x": 50, "y": 60, "rot": [1, 0, 0, 0]},
+    {"item": 0, "x": 300, "y": 100, "rot": [0.9238795, 0.3826834, 0, 0]}]}')" = 200 ] || fail "placement: $(cat "$work/placed.gcode")"
+[ "$(centres placed.gcode)" = "CENTER=300,100 CENTER=50,60 " ] || fail "placement: $(centres placed.gcode)"
+[ "$(header placed.gcode x-slice-layers)" -gt 130 ] || fail "placement: the turned cube isn't 28 mm tall"
+[ "$(slice off.out machine.json process.json filament.json cube.stl '{"placement": [
+    {"item": 0, "x": 5, "y": 60, "rot": [1, 0, 0, 0]}]}')" = 422 ] || fail "off the plate: status"
+ok "objects laid out by hand stay where they're put"
+
+# A project for another printer (256 mm bed, 3 plates, 4 filaments): every plate, on this bed.
+cp "$(dirname "$0")/../tests/fixtures/plates.3mf" "$work/plates.3mf"
+[ "$(api -o "$work/scene.bin" -w '%{http_code}' -F "machine=<$work/machine.json" -F "model=@$work/plates.3mf" "$url/v1/scene")" = 200 ] \
+    || fail "scene: $(head -c 500 "$work/scene.bin")"
+for plate in 1 2 3; do
+    [ "$(slice "plate$plate.gcode" machine.json process.json filament.json plates.3mf "{\"plate\": $plate}")" = 200 ] \
+        || fail "plate $plate: $(cat "$work/plate$plate.gcode")"
+    ! grep -q '^T[1-9]' "$work/plate$plate.gcode" || fail "plate $plate: tool changes with one filament"
+    python3 - "$work/scene.bin" "$plate" "$(centres "plate$plate.gcode")" <<'EOF' || fail "plate $plate isn't where the scene shows it"
+import json, sys
+raw = open(sys.argv[1], "rb").read()
+scene = json.loads(raw[4 : 4 + int.from_bytes(raw[:4], "little")])
+fit = scene["plates"][int(sys.argv[2]) - 1]["fit"]
+want = sorted((p["x"], p["y"]) for p in fit["items"])
+got = sorted(tuple(float(v) for v in c[7:].split(",")) for c in sys.argv[3].split())
+assert not fit["dropped"] and len(want) == len(got), (want, got)
+# Orca writes whole millimetres for some centres.
+assert all(abs(a - b) <= 1 for w, g in zip(want, got) for a, b in zip(w, g)), (want, got)
+EOF
+done
+ok "each plate of another printer's 3MF, as the plate editor shows it"
+
 head -c 4096 /dev/urandom > "$work/junk.stl"
 [ "$(slice junk.out machine.json process.json filament.json junk.stl)" = 422 ] || fail "junk model status"
 grep -q '"kind":"model"' "$work/junk.out" || fail "junk model kind: $(cat "$work/junk.out")"
