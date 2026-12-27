@@ -56,6 +56,24 @@ impl Storage {
         self.job_dir(job).join(view.file_name())
     }
 
+    /// The plate editor's view of a job's model on a bed (`key` names the bed), kept so reopening
+    /// the editor doesn't send the model to the worker again.
+    pub fn scene_path(&self, job: i64, key: &str) -> PathBuf {
+        debug_assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        self.job_dir(job).join(format!("scene-{key}.bin"))
+    }
+
+    /// Stores a scene; it appears whole or not at all.
+    pub async fn save_scene(&self, job: i64, key: &str, bytes: &[u8]) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let tag = hex::encode(crate::crypto::random_bytes::<6>());
+        let tmp = self.job_dir(job).join(format!("scene-{tag}.part"));
+        let mut f = self.create(&tmp).await?;
+        f.write_all(bytes).await?;
+        f.flush().await?;
+        tokio::fs::rename(&tmp, self.scene_path(job, key)).await
+    }
+
     /// Removes a job's preview pictures (before it's sliced again). Missing is fine.
     pub async fn remove_previews(&self, job: i64) {
         for view in super::preview::View::ALL {

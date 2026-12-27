@@ -44,6 +44,25 @@ RUN set -eu; set -- $(cat /orca-target); \
     /build/prepare-orca.sh /orca.AppImage "$1" /opt/orca /orca-src/resources/profiles; \
     rm -rf /orca.AppImage /orca-src
 
+# ── step: the STEP → STL converter and the Open CASCADE libraries it uses ─────────────────────
+# Orca's CLI can't read STEP. Everything comes from Ubuntu's packages, for the target architecture.
+FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS step
+ARG BUILDARCH
+ARG TARGETARCH
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) triple=x86_64-linux-gnu; cross=g++-x86-64-linux-gnu ;; \
+      arm64) triple=aarch64-linux-gnu; cross=g++-aarch64-linux-gnu ;; \
+      *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ "$TARGETARCH" = "$BUILDARCH" ]; then cross=g++; fi; \
+    echo "$TARGETARCH $triple $triple-g++" > /step-target; \
+    apt-get update; \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates $cross; \
+    rm -rf /var/lib/apt/lists/*
+COPY slicer-worker/docker/build-step.sh slicer-worker/docker/step2stl.cpp /build/
+RUN /build/build-step.sh $(cat /step-target) /opt/step
+
 # ── build: the worker, a static musl binary (same toolchain as printpit's Dockerfile) ─────────
 FROM --platform=$BUILDPLATFORM rust:1.97-alpine AS build
 ARG BUILDARCH
@@ -84,9 +103,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-$TARGE
 # files). Untrusted models are only ever parsed here.
 FROM ubuntu:24.04
 COPY --from=orca /opt/orca /opt/orca
+COPY --from=step /opt/step /opt/step
 COPY --from=build /printpit-slicer /usr/local/bin/printpit-slicer
 ENV PRINTPIT_SLICER_BIND=0.0.0.0:8090 \
     PRINTPIT_SLICER_ORCA=/opt/orca/bin/orca-slicer \
+    PRINTPIT_SLICER_STEP=/opt/step/bin/step2stl \
     PRINTPIT_SLICER_PROFILES=/opt/orca/resources/profiles \
     PRINTPIT_SLICER_WORK_DIR=/tmp \
     LD_LIBRARY_PATH=/opt/orca/lib/orca-runtime:/opt/orca/stubs \

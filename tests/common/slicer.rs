@@ -32,6 +32,7 @@ impl Worker {
             bind: "127.0.0.1:0".parse().unwrap(),
             token: Token::parse(TOKEN).unwrap(),
             orca: worker_dir().join("tests/fake-orca.sh"),
+            step: worker_dir().join("tests/fake-step.sh"),
             profiles: worker_dir().join("tests/fixtures/profiles"),
             work_dir: work.path().to_path_buf(),
             timeout: Duration::from_secs(30),

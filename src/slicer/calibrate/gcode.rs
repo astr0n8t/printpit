@@ -577,7 +577,7 @@ pub fn rewrite(
                         let mm_s = match area {
                             Some(area) => {
                                 let per_mm = d.e * area / len;
-                                (per_mm > 1e-6).then(|| target / per_mm)
+                                (per_mm > 1e-6).then_some(target / per_mm)
                             }
                             None => Some(target),
                         };

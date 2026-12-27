@@ -61,6 +61,7 @@ async fn profile(db: &Db, kind: Kind, name: &str) -> i64 {
 
 fn job<'a>(user_id: i64, printer_id: i64, machine: i64, process: i64, filament: i64) -> NewJob<'a> {
     NewJob {
+        draft: false,
         user_id,
         printer_id,
         model_name: "benchy.stl",
@@ -436,4 +437,86 @@ async fn deleting_and_retention() {
     printers::delete(&db, other).await.unwrap();
     let j = slicer::get_job(&db, third).await.unwrap().unwrap();
     assert_eq!((j.user_id, j.printer_id), (None, None));
+}
+
+#[tokio::test]
+async fn drafts_wait_to_be_laid_out() {
+    let (_app, db) = db().await;
+    let u = user(&db, "op").await;
+    let pr = printer(&db, "Voron").await;
+    let (m, p, f) = (
+        profile(&db, Kind::Machine, "M").await,
+        profile(&db, Kind::Process, "P").await,
+        profile(&db, Kind::Filament, "F").await,
+    );
+    let draft = NewJob {
+        draft: true,
+        ..job(u, pr, m, p, f)
+    };
+    let a = slicer::create_job(&db, &draft).await.unwrap();
+    let b = slicer::create_job(&db, &draft).await.unwrap();
+    assert_eq!(
+        slicer::get_job(&db, a).await.unwrap().unwrap().status(),
+        JobStatus::Draft
+    );
+    // Forgotten drafts lose their files like finished jobs do.
+    let now = printpit::db::now();
+    assert_eq!(slicer::retained_job_ids(&db, now - 60).await.unwrap(), [a, b]);
+    assert!(slicer::retained_job_ids(&db, now + 60).await.unwrap().is_empty());
+    assert!(slicer::retry(&db, a, "{}", true).await.unwrap());
+    let job = slicer::get_job(&db, a).await.unwrap().unwrap();
+    assert_eq!((job.status(), job.start_print), (JobStatus::Queued, true));
+    assert!(slicer::delete_job(&db, b).await.unwrap());
+}
+
+/// 0014 rebuilds `slice_jobs`; jobs and the calibration steps that point at them must survive.
+#[tokio::test]
+async fn the_draft_migration_keeps_jobs_and_calibration_links() {
+    use sqlx::Executor;
+    let mut c = <sqlx::SqliteConnection as sqlx::Connection>::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let all = sqlx::migrate!("./migrations");
+    c.execute("PRAGMA foreign_keys = ON").await.unwrap();
+    let (old, new): (Vec<_>, Vec<_>) = all.iter().partition(|m| m.version < 14);
+    for m in old {
+        c.execute(m.sql.clone()).await.unwrap();
+    }
+    for sql in [
+        "INSERT INTO printers (id, name, base_url, created_at, updated_at) VALUES (1, 'V', 'http://x', 1, 1)",
+        "INSERT INTO slicer_profiles (id, kind, name, source, settings_json, created_at, updated_at)
+         VALUES (1, 'filament', 'F', 'user', '{}', 1, 1)",
+        "INSERT INTO slice_jobs (id, printer_id, model_name, model_size, status, created_at, layers)
+         VALUES (7, 1, 'part.stl', 10, 'done', 5, 42)",
+        "INSERT INTO calibration_runs (id, printer_id, filament_id, tests, created_at, updated_at)
+         VALUES (1, 1, 1, 'temperature,retraction', 1, 1)",
+        "INSERT INTO calibration_run_steps (run_id, test, job_id, updated_at)
+         VALUES (1, 'temperature', 7, 1), (1, 'retraction', NULL, 1)",
+    ] {
+        c.execute(sql).await.unwrap();
+    }
+    for m in new {
+        c.execute(m.sql.clone()).await.unwrap();
+    }
+    let job: (i64, String, i64) = sqlx::query_as("SELECT id, model_name, layers FROM slice_jobs")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(job, (7, "part.stl".into(), 42));
+    let links: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT test, job_id FROM calibration_run_steps ORDER BY test")
+            .fetch_all(&mut c)
+            .await
+            .unwrap();
+    assert_eq!(
+        links,
+        [("retraction".into(), None), ("temperature".into(), Some(7))]
+    );
+    // The reference still works after the rebuild.
+    c.execute("DELETE FROM slice_jobs").await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM calibration_run_steps WHERE job_id IS NOT NULL")
+        .fetch_one(&mut c)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }

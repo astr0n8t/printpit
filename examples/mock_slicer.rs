@@ -27,6 +27,7 @@ async fn main() {
         bind: "127.0.0.1:8091".parse().unwrap(),
         token: Token::parse(TOKEN).unwrap(),
         orca: dir.join("tests/fake-orca.sh"),
+        step: dir.join("tests/fake-step.sh"),
         profiles: dir.join("tests/fixtures/profiles"),
         work_dir: work.path().to_path_buf(),
         timeout: Duration::from_secs(300),

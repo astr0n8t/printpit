@@ -270,6 +270,12 @@ impl Library {
         Ok(p)
     }
 
+    /// A system process by name alone, flattened: what Orca fills a project's missing settings from.
+    pub fn process(&self, name: &str) -> Option<Profile> {
+        let vendor = self.owner.get(&(Kind::Process, name.to_string()))?;
+        self.system(vendor, Kind::Process, name).ok()
+    }
+
     /// A printer model's `default_bed_type` (from its `machine_model_list` file), as Orca's name.
     /// Models are looked up in every vendor; their names are unique in practice.
     pub fn model_bed_type(&self, model: &str) -> Option<&'static str> {

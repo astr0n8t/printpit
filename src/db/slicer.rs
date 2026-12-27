@@ -280,6 +280,8 @@ pub async fn clear_printer_slicer(db: &Db, printer_id: i64) -> Result<bool, sqlx
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobStatus {
+    /// Uploaded, waiting to be laid out on the plate. Not in the queue.
+    Draft,
     Queued,
     Slicing,
     Uploading,
@@ -291,6 +293,7 @@ pub enum JobStatus {
 impl JobStatus {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
+            "draft" => Self::Draft,
             "queued" => Self::Queued,
             "slicing" => Self::Slicing,
             "uploading" => Self::Uploading,
@@ -303,6 +306,7 @@ impl JobStatus {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Draft => "draft",
             Self::Queued => "queued",
             Self::Slicing => "slicing",
             Self::Uploading => "uploading",
@@ -361,6 +365,8 @@ pub struct NewJob<'a> {
     pub filament_id: Option<i64>,
     pub options_json: &'a str,
     pub start_print: bool,
+    /// Wait to be laid out rather than join the queue.
+    pub draft: bool,
 }
 
 /// What the slicer reported, stored when a job moves on to uploading.
@@ -376,7 +382,7 @@ pub struct JobStats {
 /// The reason on jobs a restart cut short.
 pub const INTERRUPTED: &str = "interrupted: printpit restarted while this job was running";
 
-/// Creates a queued job. Pass a transaction to put its model in place before the queue can
+/// Creates a queued job (or a draft). Pass a transaction to put its model in place before the queue can
 /// see it (the web submit does).
 pub async fn create_job<'e>(
     db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
@@ -384,8 +390,10 @@ pub async fn create_job<'e>(
 ) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "INSERT INTO slice_jobs (user_id, printer_id, model_name, model_size, status, machine_profile_id,
-                                 process_id, filament_id, options_json, start_print, created_at)
-         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?) RETURNING id",
+                                 process_id, filament_id, options_json, start_print, created_at, finished_at)
+         VALUES (?1, ?2, ?3, ?4, CASE WHEN ?11 THEN 'draft' ELSE 'queued' END, ?5, ?6, ?7, ?8, ?9, ?10,
+                 CASE WHEN ?11 THEN ?10 END)
+         RETURNING id",
     )
     .bind(j.user_id)
     .bind(j.printer_id)
@@ -397,6 +405,7 @@ pub async fn create_job<'e>(
     .bind(j.options_json)
     .bind(j.start_print)
     .bind(now())
+    .bind(j.draft)
     .fetch_one(db)
     .await
 }
@@ -536,14 +545,14 @@ pub async fn cancel(db: &Db, id: i64) -> Result<bool, sqlx::Error> {
     Ok(res.rows_affected() == 1)
 }
 
-/// A finished job back into the queue (reslice, upload again), with fresh options.
+/// A draft or a finished job into the queue (laid out, sliced again), with fresh options.
 pub async fn retry(db: &Db, id: i64, options_json: &str, start_print: bool) -> Result<bool, sqlx::Error> {
     let res = sqlx::query(
         "UPDATE slice_jobs SET status = 'queued', options_json = ?, start_print = ?, output_name = NULL,
                                est_seconds = NULL, filament_mm = NULL, filament_g = NULL, layers = NULL,
                                gcode_size = NULL, error = NULL, log_tail = NULL, started_at = NULL,
                                finished_at = NULL
-         WHERE id = ? AND status IN ('done', 'failed', 'cancelled')",
+         WHERE id = ? AND status IN ('draft', 'done', 'failed', 'cancelled')",
     )
     .bind(options_json)
     .bind(start_print)
@@ -566,13 +575,14 @@ pub async fn interrupt_running(db: &Db) -> Result<u64, sqlx::Error> {
     Ok(res.rows_affected())
 }
 
-/// Deletes a finished job's row. Unfinished jobs must be cancelled first.
+/// Deletes a finished job's (or a draft's) row. Unfinished jobs must be cancelled first.
 pub async fn delete_job(db: &Db, id: i64) -> Result<bool, sqlx::Error> {
-    let res =
-        sqlx::query("DELETE FROM slice_jobs WHERE id = ? AND status IN ('done', 'failed', 'cancelled')")
-            .bind(id)
-            .execute(db)
-            .await?;
+    let res = sqlx::query(
+        "DELETE FROM slice_jobs WHERE id = ? AND status IN ('draft', 'done', 'failed', 'cancelled')",
+    )
+    .bind(id)
+    .execute(db)
+    .await?;
     Ok(res.rows_affected() == 1)
 }
 

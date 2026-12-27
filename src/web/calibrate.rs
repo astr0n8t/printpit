@@ -870,6 +870,7 @@ async fn queue_test(
     let id = store::create_job(
         &mut *tx,
         &NewJob {
+            draft: false,
             user_id: user.id,
             printer_id: ctx.printer.id,
             model_name: &model_name,

@@ -30,6 +30,7 @@ async fn start_with(f: impl FnOnce(&mut Config)) -> Worker {
         bind: "127.0.0.1:0".parse().unwrap(),
         token: Token::parse(TOKEN).unwrap(),
         orca: manifest().join("tests/fake-orca.sh"),
+        step: manifest().join("tests/fake-step.sh"),
         profiles: manifest().join("tests/fixtures/profiles"),
         work_dir: work.path().to_path_buf(),
         timeout: Duration::from_secs(60),
@@ -385,18 +386,28 @@ async fn options_reach_the_command_line() {
             "options",
             json!({"orient": true, "plate": 2, "project_settings": true}).to_string(),
         )
-        .part("model", Part::bytes(w.model("ok")).file_name("project.3mf"));
+        .part(
+            "model",
+            Part::bytes(fixture("plates.3mf")).file_name("project.3mf"),
+        );
     let res = w.slice(form).await;
     assert_eq!(res.status(), StatusCode::OK);
-    let args = w.rec("args.txt").replace('\n', " ");
+    let gcode = res.text().await.unwrap();
+    let args = gcode
+        .split("; fake arguments: ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
     assert!(
         args.contains("--load-settings machine.json --arrange 1 --orient 1"),
         "{args}"
     );
     assert!(args.contains("--slice 2"), "{args}");
-    assert!(args.ends_with("model.3mf "), "{args}");
+    assert!(args.ends_with(" placed.3mf"), "{args}");
     assert!(
-        w.rec("process.json").is_empty(),
+        !args.contains("process.json"),
         "project settings: our process isn't sent"
     );
 }
@@ -610,4 +621,250 @@ fn fake_orca_is_executable() {
         .permissions()
         .mode();
     assert!(mode & 0o111 != 0, "chmod +x tests/fake-orca.sh");
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(manifest().join("tests/fixtures").join(name)).unwrap()
+}
+
+impl Worker {
+    /// A slice (or scene) request for a model from the fixtures or by hand.
+    fn project_form(&self, name: &str, model: Vec<u8>, options: Value) -> Form {
+        Form::new()
+            .text("machine", machine().to_string())
+            .text("process", process().to_string())
+            .text("filament", json!({"name": "PLA", "type": "filament"}).to_string())
+            .text("options", options.to_string())
+            .part("model", Part::bytes(model).file_name(name.to_string()))
+    }
+}
+
+/// The scene's JSON header.
+async fn scene(w: &Worker, name: &str, model: Vec<u8>) -> (Value, usize) {
+    let form = Form::new()
+        .text(
+            "machine",
+            json!({"name": "Small", "printable_area": ["0x0", "120x0", "120x120", "0x120"], "printable_height": "120"})
+                .to_string(),
+        )
+        .part("model", Part::bytes(model).file_name(name.to_string()));
+    let res = w.post("/v1/scene").multipart(form).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.bytes().await.unwrap();
+    let n = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    assert_eq!(n % 4, 0);
+    (
+        serde_json::from_slice(&body[4..4 + n]).unwrap(),
+        body.len() - 4 - n,
+    )
+}
+
+#[tokio::test]
+async fn scenes_show_plates_fitted_to_the_machine() {
+    let w = start().await;
+    let (s, rest) = scene(&w, "x.3mf", fixture("plates.3mf")).await;
+    assert_eq!(s["source"]["size"], json!([256.0, 256.0]));
+    assert_eq!(s["items"].as_array().unwrap().len(), 4);
+    let fits: Vec<&str> = s["plates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["fit"]["how"].as_str().unwrap())
+        .collect();
+    assert_eq!(fits, ["arranged", "kept", "centred"]);
+    // Four boxes: 8 points and 12 triangles each.
+    assert_eq!(rest, 4 * (8 + 12) * 12);
+
+    // Anything else is converted by Orca first.
+    let (s, _) = scene(&w, "x.obj", w.model("ok")).await;
+    assert_eq!(s["plates"][0]["fit"]["items"][0]["x"], json!(60.0));
+    w.assert_work_dir_empty().await;
+
+    let bad = Form::new()
+        .text(
+            "machine",
+            json!({"name": "No bed", "printable_area": ["0x0"]}).to_string(),
+        )
+        .part("model", Part::bytes(fixture("plates.3mf")).file_name("x.3mf"));
+    let res = w.post("/v1/scene").multipart(bad).send().await.unwrap();
+    assert_eq!(res.status(), 422);
+    assert_eq!(error(res).await["kind"], "profile");
+}
+
+#[tokio::test]
+async fn projects_are_laid_out_before_slicing() {
+    let w = start().await;
+    let res = w
+        .slice(w.project_form("x.3mf", fixture("plates.3mf"), json!({"plate": 2})))
+        .await;
+    assert_eq!(res.status(), 200);
+    let gcode = res.text().await.unwrap();
+    assert!(
+        gcode.contains("--arrange 0") && gcode.contains("placed.3mf"),
+        "{gcode}"
+    );
+    assert!(gcode.contains("--slice 2") && gcode.contains("--allow-newer-file"));
+
+    let one = json!({"item": 0, "x": 50, "y": 60, "rot": [1, 0, 0, 0]});
+    let res = w
+        .slice(w.project_form("x.obj", w.model("ok"), json!({"placement": [one, one]})))
+        .await;
+    assert_eq!(res.status(), 200, "{}", res.text().await.unwrap());
+
+    for (options, what) in [
+        (json!({"plate": 4}), "no plate 4"),
+        (
+            json!({"placement": [{"item": 0, "x": 2, "y": 60, "rot": [1, 0, 0, 0]}]}),
+            "bracket isn't fully on the build plate",
+        ),
+        (
+            json!({"placement": [{"item": 9, "x": 50, "y": 60, "rot": [1, 0, 0, 0]}]}),
+            "isn't in the model",
+        ),
+    ] {
+        let res = w
+            .slice(w.project_form("x.3mf", fixture("plates.3mf"), options))
+            .await;
+        assert_eq!(res.status(), 422, "{what}");
+        let e = error(res).await;
+        assert_eq!(e["kind"], "model");
+        assert!(e["error"].as_str().unwrap().contains(what), "{e}");
+    }
+    for options in [
+        json!({"placement": []}),
+        json!({"placement": [one], "orient": true}),
+        json!({"placement": [{"item": 0, "x": 1, "y": 1}]}),
+    ] {
+        let res = w
+            .slice(w.project_form("x.3mf", fixture("plates.3mf"), options))
+            .await;
+        assert_eq!(res.status(), 400);
+    }
+    w.assert_work_dir_empty().await;
+}
+
+#[test]
+fn fake_step_is_executable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(manifest().join("tests/fake-step.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert!(mode & 0o111 != 0, "chmod +x tests/fake-step.sh");
+}
+
+#[tokio::test]
+async fn step_files_are_converted_first() {
+    let w = start().await;
+    let step = |line: &str| format!("ISO-10303-21;\n{line}\n").into_bytes();
+    let send = |name: &'static str, body: Vec<u8>, options: Value| {
+        let w = &w;
+        async move {
+            let form = Form::new()
+                .text("machine", machine().to_string())
+                .text("process", process().to_string())
+                .text("filament", json!({"name": "PLA"}).to_string())
+                .text("options", options.to_string())
+                .part("model", Part::bytes(body).file_name(name));
+            w.slice(form).await
+        }
+    };
+    let fake = String::from_utf8(w.model("ok")).unwrap();
+    let res = send("part.STEP", step(fake.trim()), json!({"copies": 2})).await;
+    assert_eq!(res.status(), 200);
+    assert!(w.rec("args.txt").ends_with("--clone-objects\n2\n--mstpp\n60\n--slice\n1\n--outputdir\nout\n--debug\n3\n--logfile\norca.log\nmodel.stl\n"), "{}", w.rec("args.txt"));
+
+    let one = json!({"item": 0, "x": 50, "y": 60, "rot": [1, 0, 0, 0]});
+    let res = send("part.stp", step(""), json!({"placement": [one]})).await;
+    assert_eq!(res.status(), 200);
+    assert!(res.text().await.unwrap().contains("placed.3mf"));
+
+    let form = Form::new()
+        .text("machine", machine().to_string())
+        .part("model", Part::bytes(step("")).file_name("part.step"));
+    let res = w.post("/v1/scene").multipart(form).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+
+    for (line, kind, says) in [
+        (
+            "/* FAKE bad */",
+            "model",
+            "there's no solid or surface in this STEP file",
+        ),
+        ("/* FAKE crash */", "crashed", "couldn't be converted"),
+    ] {
+        let res = send("part.step", step(line), json!({})).await;
+        assert_eq!(res.status(), 422);
+        let e = error(res).await;
+        assert_eq!(e["kind"], kind, "{e}");
+        assert!(e["error"].as_str().unwrap().contains(says), "{e}");
+    }
+    w.assert_work_dir_empty().await;
+
+    let w = start_with(|c| c.timeout = Duration::from_millis(300)).await;
+    let form = Form::new().text("machine", machine().to_string()).part(
+        "model",
+        Part::bytes(step("/* FAKE sleep */")).file_name("part.step"),
+    );
+    let res = w.post("/v1/scene").multipart(form).send().await.unwrap();
+    assert_eq!(error(res).await["kind"], "timeout");
+    w.assert_work_dir_empty().await;
+
+    let w = start_with(|c| c.step = "/nonexistent/step2stl".into()).await;
+    let form = Form::new()
+        .text("machine", machine().to_string())
+        .part("model", Part::bytes(step("")).file_name("part.step"));
+    let res = w.post("/v1/scene").multipart(form).send().await.unwrap();
+    assert_eq!(res.status(), 422);
+    assert!(
+        error(res).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("can't convert STEP")
+    );
+}
+
+#[tokio::test]
+async fn a_prime_tower_has_a_place() {
+    let w = start().await;
+    let send = |options: Value| {
+        let mut machine = machine();
+        machine["enable_prime_tower"] = json!("1");
+        let form = Form::new()
+            .text("machine", machine.to_string())
+            .text("options", options.to_string())
+            .part("model", Part::bytes(fixture("plates.3mf")).file_name("x.3mf"));
+        w.slice(form)
+    };
+    let ab = json!([{"item": 0, "x": 50, "y": 60, "rot": [1, 0, 0, 0]},
+                    {"item": 1, "x": 50, "y": 100, "rot": [1, 0, 0, 0]}]);
+    for (options, says) in [
+        (json!({"project_settings": true}), None),
+        (
+            json!({"project_settings": true, "placement": ab, "tower": [120, 120]}),
+            None,
+        ),
+        (
+            json!({"project_settings": true, "placement": ab, "tower": [45, 50]}),
+            Some("the prime tower overlaps bracket"),
+        ),
+        (
+            json!({"project_settings": true, "placement": ab, "tower": [190, 50]}),
+            Some("isn't fully on the build plate"),
+        ),
+        (
+            json!({"project_settings": true, "tower": [190, 50]}),
+            Some("no usable position"),
+        ),
+    ] {
+        let res = send(options.clone()).await;
+        match says {
+            None => assert_eq!(res.status(), 200, "{options}"),
+            Some(s) => {
+                assert!(!res.status().is_success(), "{options}");
+                let e = error(res).await;
+                assert!(e["error"].as_str().unwrap().contains(s), "{e}");
+            }
+        }
+    }
 }

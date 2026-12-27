@@ -12,6 +12,7 @@ use subtle::ConstantTimeEq;
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8090";
 pub const DEFAULT_ORCA: &str = "/opt/orca/bin/orca-slicer";
+pub const DEFAULT_STEP: &str = "/opt/step/bin/step2stl";
 pub const DEFAULT_PROFILES: &str = "/opt/orca/resources/profiles";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 900;
 pub const DEFAULT_MAX_MODEL_MB: u64 = 256;
@@ -82,6 +83,8 @@ pub struct Config {
     pub token: Token,
     /// The `orca-slicer` executable.
     pub orca: PathBuf,
+    /// Turns STEP files into STL, which Orca's CLI can read (`docker/step2stl.cpp`).
+    pub step: PathBuf,
     /// Orca's bundled `resources/profiles` (vendor index files plus their folders).
     pub profiles: PathBuf,
     /// Per-request temp dirs go here (a tmpfs in the image).
@@ -132,6 +135,7 @@ impl Config {
             bind,
             token,
             orca: path("PRINTPIT_SLICER_ORCA", DEFAULT_ORCA),
+            step: path("PRINTPIT_SLICER_STEP", DEFAULT_STEP),
             profiles: path("PRINTPIT_SLICER_PROFILES", DEFAULT_PROFILES),
             work_dir: get("PRINTPIT_SLICER_WORK_DIR").map_or_else(std::env::temp_dir, PathBuf::from),
             timeout: Duration::from_secs(timeout),

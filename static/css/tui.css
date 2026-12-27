@@ -463,3 +463,21 @@ ul.report li { margin: 0 0 0.5em; overflow-wrap: anywhere; }
 .calib-unsaved ul { margin: 0.2em 0 0.5em; padding-left: 2ch; }
 .calib-tests { border: 1px solid var(--dim); margin: 0 0 0.8em; padding: 0.4em 1ch; display: flex; flex-direction: column; gap: 0.2em; }
 .info { color: var(--info); }
+
+/* plate editor */
+.slice-form:has(input[name="layout"]:checked) .plain-slice, .slice-form:not(:has(input[name="layout"]:checked)) .then-layout { display: none; }
+.plate { display: grid; grid-template-columns: minmax(0, 1fr) 34ch; gap: 0 2ch; }
+.plate-view { display: block; width: 100%; height: min(62vh, 44rem); border: 1px solid var(--border); touch-action: none; cursor: grab; }
+.plate-notes, .plate-list { list-style: none; margin: 0 0 0.6em; padding: 0; }
+.plate-list { max-height: 14rem; overflow-y: auto; }
+.plate-list li { display: flex; gap: 1ch; align-items: baseline; }
+.plate-list input { flex: none; }
+.plate-list button { border: 0; padding: 0.1em 0; background: none; color: var(--fg); text-align: left; overflow-wrap: anywhere; white-space: normal; min-width: 0; }
+.plate-list button::before, .plate-list button::after { content: none; }
+.plate-list button[aria-pressed="true"] { color: var(--accent); font-weight: bold; }
+.plate-sel { border: 1px solid var(--border); margin: 0.6em 0; padding: 0.4em 1ch; min-width: 0; }
+.plate-sel legend { overflow-wrap: anywhere; }
+@media (max-width: 60rem) {
+  .plate { grid-template-columns: minmax(0, 1fr); }
+  .plate-view { height: 55vh; }
+}
